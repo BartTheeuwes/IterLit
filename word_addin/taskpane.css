@@ -669,6 +669,84 @@ body {
   white-space: nowrap;
 }
 
+.retracted-tag {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: var(--danger-soft);
+  color: var(--danger);
+  border: 1px solid rgba(220, 38, 38, 0.35);
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+  line-height: 1.3;
+  white-space: nowrap;
+}
+
+.retracted-warn-box {
+  margin-top: 6px;
+  padding: 6px 8px;
+  border-radius: 6px;
+  background: var(--danger-soft);
+  border: 1px solid rgba(220, 38, 38, 0.4);
+  color: var(--danger);
+  font-size: 11px;
+  line-height: 1.35;
+}
+
+.style-search-box {
+  margin-top: 2px;
+}
+
+.catalog-card {
+  margin-top: 4px;
+}
+
+.catalog-search-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+}
+
+.catalog-results {
+  margin-top: 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.catalog-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: #f8fafc;
+}
+
+.catalog-row-info {
+  min-width: 0;
+  flex: 1;
+}
+
+.catalog-row-title {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.catalog-row-sub {
+  font-size: 10px;
+  color: var(--text-muted);
+}
+
 /* Sticky Footer */
 .sticky-footer {
   border-top: 1px solid var(--border);
@@ -1035,6 +1113,7 @@ body {
   .draft-tray,
   .doc-cited-row,
   .legacy-item,
+  .catalog-row,
   .paper-row:hover {
     background: #1e293b;
   }

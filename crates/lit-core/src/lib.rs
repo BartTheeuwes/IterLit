@@ -17,13 +17,19 @@ pub mod word_setup;
 mod tests;
 
 pub use alerts::{
-    check_library_alerts, is_non_journal_published_candidate, is_preprint_doi_or_journal,
+    RetractionMatch, check_library_alerts, check_papers_retractions_only,
+    is_non_journal_published_candidate, is_preprint_doi_or_journal,
+    parse_crossref_retraction_info, parse_europepmc_retraction_info,
 };
 pub use backup::{create_rolling_backup, ensure_daily_backup, get_backups_dir, list_backups};
 pub use citation_styles::{
-    ParsedAuthor, format_bibliography_entry, format_document_citations, get_paper_authors,
-    list_styles, match_legacy_csl_items, paper_to_csl_json, parse_author_name,
-    short_authors_display,
+    ParsedAuthor, abbreviate_journal_title, format_bibliography_entry, format_bibliography_list,
+    format_bibliography_list_with_dir, format_document_citations,
+    format_document_citations_with_dir, format_intext_citation_list, get_paper_authors,
+    get_style_info, get_style_info_with_dir, get_styles_dir, import_local_csl_file,
+    install_csl_style, invalidate_style_cache, list_installed_custom_styles, list_styles,
+    list_styles_with_dir, match_legacy_csl_items, paper_to_csl_json, parse_author_name,
+    remove_installed_csl_style, search_csl_catalog, set_styles_dir, short_authors_display,
 };
 pub use db::{BulkActionResult, Database, SearchHit, compute_paper_id, matches_smart_rules};
 pub use importers::{

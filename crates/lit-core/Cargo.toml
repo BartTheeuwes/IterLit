@@ -28,3 +28,4 @@ base64.workspace = true
 ring.workspace = true
 rusqlite.workspace = true
 reqwest.workspace = true
+hayagriva.workspace = true

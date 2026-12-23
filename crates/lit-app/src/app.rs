@@ -17,9 +17,15 @@ use lit_analyze::pipeline::{
     resegment_single_figure,
 };
 use lit_analyze::vlm_optional::refine_figure_panels_with_openai;
-use lit_bridge::{BridgeEvent, BridgeHandle, WordPickerResolution, start_embedded_bridge};
-use lit_core::alerts::check_library_alerts;
+use lit_bridge::{
+    BridgeEvent, BridgeHandle, WordPickerResolution, WordSidebarCommand, start_embedded_bridge,
+};
+use lit_core::alerts::{check_library_alerts, check_papers_retractions_only};
 use lit_core::backup::{create_rolling_backup, ensure_daily_backup, list_backups};
+use lit_core::citation_styles::{
+    import_local_csl_file, install_csl_style, remove_installed_csl_style, search_csl_catalog,
+    set_styles_dir,
+};
 use lit_core::db::Database;
 use lit_core::importers::{
     ImportReferencesOptions, format_library_bibtex, format_library_ris,
@@ -32,9 +38,9 @@ use lit_core::model_assets::{
 };
 use lit_core::models::{
     ANALYSIS_VERSION, AnalysisProgressEvent, AppSettingsData, BackupEntry,
-    CitationGraphResponse, CollectionItem, DuplicateGroupItem, FigureData, GraphPrefs,
-    HighlightsHubItem, MetadataUpdate, PageSize, PanelData, PaperAnalysis, PaperSummary,
-    ReadingPosition, SmartCollectionItem,
+    CitationGraphResponse, CollectionItem, CslCatalogEntry, DuplicateGroupItem, FigureData,
+    GraphPrefs, HighlightsHubItem, MetadataUpdate, PageSize, PanelData, PaperAnalysis,
+    PaperSummary, ReadingPosition, SmartCollectionItem, WordStyleInfo,
 };
 use lit_core::oa_download::download_open_access_paper;
 use lit_core::paths::RuntimePaths;
@@ -72,6 +78,9 @@ use crate::reader_view::{
     ReaderAction, ReaderContext, ReaderTabState, ReaderViewState, TextureCache, show_reader_view,
 };
 use crate::theme;
+use crate::word_sidebar::{
+    WordSidebarAction, WordSidebarState, spawn_trigger_word_apply_pending,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppMode {
@@ -163,6 +172,16 @@ enum BgMessage {
         result: Result<PanelModelsStatus, String>,
         manual: bool,
     },
+    CslCatalogLoaded {
+        for_sidebar: bool,
+        result: Result<Vec<CslCatalogEntry>, String>,
+    },
+    CslStyleInstalled {
+        for_sidebar: bool,
+        set_as_default: bool,
+        result: Result<WordStyleInfo, String>,
+    },
+    AutoCheckRetractions(Vec<String>),
 }
 
 pub struct LitReaderApp {
@@ -221,6 +240,7 @@ pub struct LitReaderApp {
     duplicates_modal: DuplicatesModalState,
     smart_modal: SmartCollectionModalState,
     word_cite_modal: WordCiteModalState,
+    word_sidebar: WordSidebarState,
 
     // Background worker messaging & UX status
     bg_tx: Sender<BgMessage>,
@@ -279,6 +299,9 @@ impl LitReaderApp {
                 .ok();
         }
 
+        // Register CSL styles cache directory globally before starting bridge or UI
+        set_styles_dir(paths.styles_dir.clone());
+
         // Initialize native PDFium engine on dedicated preemptive worker thread
         let (pdf_engine, pdf_init_error) = match PdfEngine::new(Some(&paths.bin_dir)) {
             Ok(eng) => (Some(eng), None),
@@ -295,6 +318,23 @@ impl LitReaderApp {
                     "Embedded extension/Word bridge active on HTTP :{} (HTTPS :{})",
                     handle.http_port, handle.https_port
                 );
+                // Wake the UI thread immediately when Word or the Browser Extension sends an event
+                let mut wake_rx = handle.state.events_tx.subscribe();
+                let wake_ctx = cc.egui_ctx.clone();
+                std::thread::Builder::new()
+                    .name("iterlit-bridge-waker".to_string())
+                    .spawn(move || {
+                        loop {
+                            match wake_rx.blocking_recv() {
+                                Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    wake_ctx.request_repaint_of(egui::ViewportId::ROOT);
+                                    wake_ctx.request_repaint();
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                            }
+                        }
+                    })
+                    .ok();
                 Some(handle)
             }
             Err(err) => {
@@ -372,6 +412,7 @@ impl LitReaderApp {
             duplicates_modal: DuplicatesModalState::new(),
             smart_modal: SmartCollectionModalState::new(),
             word_cite_modal: WordCiteModalState::new(),
+            word_sidebar: WordSidebarState::new(),
             bg_tx,
             bg_rx,
             busy_tasks: 0,
@@ -1191,6 +1232,7 @@ impl LitReaderApp {
 
         // 2. Poll embedded HTTP/HTTPS bridge events (Browser Clipper & Microsoft Word Add-in)
         let mut trigger_auto_dup_check = false;
+        let mut trigger_retraction_ids: Vec<String> = Vec::new();
         let mut bridge_events = Vec::new();
         if let Some(ref mut bridge) = self.bridge {
             while let Ok(evt) = bridge.events_rx.try_recv() {
@@ -1212,6 +1254,20 @@ impl LitReaderApp {
                     {
                         trigger_auto_dup_check = true;
                     }
+                    if self.settings.auto_check_retractions
+                        && (reason == "clipper_import" || reason == "clipper_verified")
+                    {
+                        // Check the most recently added 3 papers cleanly against Retraction Watch
+                        let mut recent: Vec<&PaperSummary> = self
+                            .papers
+                            .iter()
+                            .filter(|p| !p.is_supplement && !p.is_retracted)
+                            .collect();
+                        recent.sort_by(|a, b| b.added_at.cmp(&a.added_at));
+                        for p in recent.into_iter().take(3) {
+                            trigger_retraction_ids.push(p.paper_id.clone());
+                        }
+                    }
                 }
                 BridgeEvent::OpenPaperInApp { paper_id } => {
                     self.reload_library_cache();
@@ -1227,10 +1283,23 @@ impl LitReaderApp {
                 }
                 BridgeEvent::WordPickerRequested(req) => {
                     self.reload_library_cache();
-                    self.word_cite_modal.open_for_request(req);
-                    self.window_hidden_to_tray = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                    // Open ONLY the docked Word companion sidebar (never raise the main IterLit app!)
+                    self.word_sidebar.open_for_picker_request(req);
+                }
+                BridgeEvent::WordSidebarToggle { snapshot } => {
+                    self.reload_library_cache();
+                    if let Some(cancelled_sid) = self.word_sidebar.handle_toggle(snapshot)
+                        && let Some(ref bridge) = self.bridge
+                    {
+                        let _ = bridge
+                            .resolve_word_picker(&cancelled_sid, WordPickerResolution::Cancel);
+                    }
+                }
+                BridgeEvent::WordDocStateUpdated {
+                    snapshot,
+                    status_msg,
+                } => {
+                    self.word_sidebar.apply_snapshot(snapshot, status_msg);
                 }
             }
             ctx.request_repaint();
@@ -1604,6 +1673,108 @@ impl LitReaderApp {
                         trigger_auto_dup_check = true;
                     }
                 }
+                BgMessage::AutoCheckRetractions(pids) => {
+                    if self.settings.auto_check_retractions {
+                        trigger_retraction_ids.extend(pids);
+                    }
+                }
+                BgMessage::CslCatalogLoaded {
+                    for_sidebar,
+                    result,
+                } => {
+                    if for_sidebar {
+                        self.word_sidebar.catalog_loading = false;
+                        match result {
+                            Ok(entries) => {
+                                self.word_sidebar.catalog_results = entries;
+                                self.word_sidebar.catalog_error = None;
+                            }
+                            Err(err) => {
+                                self.word_sidebar.catalog_error = Some(err);
+                            }
+                        }
+                    } else {
+                        self.settings_modal.csl_catalog_loading = false;
+                        match result {
+                            Ok(entries) => {
+                                self.settings_modal.csl_catalog_results = entries;
+                                self.settings_modal.csl_catalog_error = None;
+                            }
+                            Err(err) => {
+                                self.settings_modal.csl_catalog_error = Some(err);
+                            }
+                        }
+                    }
+                }
+                BgMessage::CslStyleInstalled {
+                    for_sidebar,
+                    set_as_default,
+                    result,
+                } => {
+                    if for_sidebar {
+                        self.word_sidebar.installing_style_id = None;
+                        match result {
+                            Ok(info) => {
+                                self.word_sidebar.style_id = info.id.clone();
+                                for e in &mut self.word_sidebar.catalog_results {
+                                    if e.id == info.id {
+                                        e.installed = true;
+                                    }
+                                }
+                                self.word_sidebar.set_status(
+                                    false,
+                                    format!("Installed & applied {}", info.name),
+                                );
+                                if let Some(sid) = self.word_sidebar.active_session_id.take() {
+                                    if let Some(ref bridge) = self.bridge {
+                                        let _ = bridge.resolve_word_picker(
+                                            &sid,
+                                            WordPickerResolution::ChangeStyle {
+                                                style_id: info.id.clone(),
+                                            },
+                                        );
+                                    }
+                                } else if let Some(ref bridge) = self.bridge {
+                                    bridge.queue_word_sidebar_command(
+                                        WordSidebarCommand::ChangeStyle {
+                                            style_id: info.id.clone(),
+                                        },
+                                    );
+                                    spawn_trigger_word_apply_pending(&self.paths.data_dir);
+                                }
+                            }
+                            Err(err) => {
+                                self.word_sidebar
+                                    .set_status(true, format!("Style install failed: {err}"));
+                            }
+                        }
+                    } else {
+                        self.settings_modal.csl_installing_id = None;
+                        match result {
+                            Ok(info) => {
+                                for e in &mut self.settings_modal.csl_catalog_results {
+                                    if e.id == info.id {
+                                        e.installed = true;
+                                    }
+                                }
+                                if set_as_default {
+                                    self.settings_modal.draft.default_citation_style =
+                                        info.id.clone();
+                                    self.settings.default_citation_style = info.id.clone();
+                                    let _ = self.db.save_settings(&self.settings, None);
+                                }
+                                self.settings_modal.set_status(
+                                    false,
+                                    format!("Installed CSL style: {}", info.name),
+                                );
+                            }
+                            Err(err) => {
+                                self.settings_modal
+                                    .set_status(true, format!("Style install failed: {err}"));
+                            }
+                        }
+                    }
+                }
                 BgMessage::SettingsStatus {
                     is_error,
                     text,
@@ -1721,6 +1892,10 @@ impl LitReaderApp {
 
         if trigger_auto_dup_check {
             self.spawn_background_duplicate_check(true);
+            ctx.request_repaint();
+        }
+        if !trigger_retraction_ids.is_empty() && self.settings.auto_check_retractions {
+            self.spawn_lightweight_retraction_check(trigger_retraction_ids);
             ctx.request_repaint();
         }
 
@@ -1886,6 +2061,7 @@ impl LitReaderApp {
         self.settings_modal.models_download_label = self.models_download_label.clone();
         self.settings_modal.extension_dir = Some(self.paths.extension_dir.clone());
         self.settings_modal.word_addin_dir = Some(self.paths.word_addin_dir.clone());
+        self.settings_modal.styles_dir = Some(self.paths.styles_dir.clone());
         let ws = get_word_setup_status(&self.paths.certs_dir, &self.paths.word_addin_dir);
         self.settings_modal.word_global_installed = ws.global_plugin.installed;
         self.settings_modal.word_global_supported = ws.global_plugin.supported;
@@ -3243,6 +3419,85 @@ impl LitReaderApp {
                     self.duplicates_modal.set_groups(groups);
                     self.push_toast(false, format!("Merged {merged_count} duplicate group(s)."));
                 }
+                ModalAction::DeleteDuplicatePaper {
+                    paper_id,
+                    delete_reference,
+                } => {
+                    self.close_paper_tab(&paper_id);
+                    if delete_reference {
+                        let _ = self.db.delete_paper(&paper_id, true);
+                    } else {
+                        let _ = self.db.remove_paper_pdf(&paper_id, Some(&self.paths.pdfs_dir));
+                    }
+                    self.reload_library_cache();
+                    let groups = self.db.find_duplicates().unwrap_or_default();
+                    self.duplicate_group_count = groups.len();
+                    self.cached_duplicate_groups = groups.clone();
+                    if self.duplicate_group_count == 0 {
+                        self.last_notified_dup_sig.clear();
+                    } else {
+                        self.last_notified_dup_sig = duplicate_groups_signature(&groups);
+                    }
+                    self.duplicates_modal.set_groups(groups);
+                    let msg = if delete_reference {
+                        "Deleted duplicate paper and PDF file(s)."
+                    } else {
+                        "Removed PDF file from duplicate entry."
+                    };
+                    self.duplicates_modal.set_status(false, msg);
+                    self.push_toast(false, msg);
+                }
+                ModalAction::SearchCslCatalog { query, for_sidebar } => {
+                    self.spawn_csl_catalog_search(query, for_sidebar);
+                }
+                ModalAction::InstallCslStyle {
+                    style_id,
+                    set_as_default,
+                } => {
+                    self.spawn_csl_style_install(style_id, false, set_as_default);
+                }
+                ModalAction::ImportCslFile {
+                    path,
+                    set_as_default,
+                } => {
+                    self.spawn_csl_file_import(path, false, set_as_default);
+                }
+                ModalAction::RemoveCslStyle { style_id } => {
+                    match remove_installed_csl_style(&self.paths.styles_dir, &style_id) {
+                        Ok(true) => {
+                            if self.settings_modal.draft.default_citation_style == style_id {
+                                self.settings_modal.draft.default_citation_style =
+                                    "nature".to_string();
+                            }
+                            if self.settings.default_citation_style == style_id {
+                                self.settings.default_citation_style = "nature".to_string();
+                                let _ = self.db.save_settings(&self.settings, None);
+                            }
+                            for e in &mut self.settings_modal.csl_catalog_results {
+                                if e.id == style_id {
+                                    e.installed = false;
+                                }
+                            }
+                            self.settings_modal
+                                .set_status(false, format!("Removed custom style '{style_id}'."));
+                        }
+                        Ok(false) => {
+                            self.settings_modal
+                                .set_status(true, "Style file was not found on disk.");
+                        }
+                        Err(err) => {
+                            self.settings_modal
+                                .set_status(true, format!("Could not remove style: {err}"));
+                        }
+                    }
+                }
+                ModalAction::CheckRetractionsNow => {
+                    self.spawn_check_alerts(None);
+                    self.settings_modal.set_status(
+                        false,
+                        "Running Retraction Watch & preprint alert check across library...",
+                    );
+                }
                 ModalAction::SaveSmartCollection {
                     id,
                     name,
@@ -3558,6 +3813,9 @@ impl LitReaderApp {
                     }
                     let _ = tx.send(BgMessage::LibraryRefreshed);
                     let _ = tx.send(BgMessage::AutoCheckDuplicates);
+                    if res.verified {
+                        let _ = tx.send(BgMessage::AutoCheckRetractions(vec![pid.clone()]));
+                    }
                     let _ = tx.send(BgMessage::Toast {
                         is_error: false,
                         text: if res.verified {
@@ -3634,10 +3892,113 @@ impl LitReaderApp {
             let _ = tx.send(BgMessage::Toast {
                 is_error: false,
                 text: format!(
-                    "Alert check complete: {retracted} retracted, {updates} peer-reviewed preprint update(s)."
+                    "Retraction Watch & alert check complete: {retracted} retracted, {updates} peer-reviewed preprint update(s)."
                 ),
             });
         });
+    }
+
+    /// Ultra-lightweight silent Retraction Watch check for newly added or verified papers
+    /// (batched Crossref Retraction Watch `updated-by` + OpenAlex + Europe PMC, zero bulk files).
+    fn spawn_lightweight_retraction_check(&mut self, ids: Vec<String>) {
+        let mut seen = HashSet::new();
+        let papers: Vec<PaperSummary> = ids
+            .into_iter()
+            .filter(|id| seen.insert(id.clone()))
+            .filter_map(|id| self.db.get_paper(&id).ok().flatten())
+            .filter(|p| {
+                !p.is_supplement
+                    && !p.is_retracted
+                    && (p.doi.as_deref().is_some_and(|d| !d.trim().is_empty())
+                        || p.pmid.as_deref().is_some_and(|m| !m.trim().is_empty()))
+            })
+            .collect();
+        if papers.is_empty() {
+            return;
+        }
+        let db = self.db.clone();
+        let tx = self.bg_tx.clone();
+        std::thread::Builder::new()
+            .name("iterlit-retraction-watch".to_string())
+            .spawn(move || {
+                let alerts = check_papers_retractions_only(&papers);
+                let mut newly_retracted = 0usize;
+                for (pid, upd) in &alerts {
+                    if upd.is_retracted {
+                        let _ = db.update_paper_alerts(pid, upd);
+                        newly_retracted += 1;
+                    }
+                }
+                if newly_retracted > 0 {
+                    let _ = tx.send(BgMessage::LibraryRefreshed);
+                    let _ = tx.send(BgMessage::Toast {
+                        is_error: true,
+                        text: format!(
+                            "Retraction Watch Alert: {newly_retracted} newly added paper{} flagged as retracted!",
+                            if newly_retracted == 1 { "" } else { "s" }
+                        ),
+                    });
+                }
+            })
+            .ok();
+    }
+
+    fn spawn_csl_catalog_search(&mut self, query: String, for_sidebar: bool) {
+        let styles_dir = self.paths.styles_dir.clone();
+        let tx = self.bg_tx.clone();
+        std::thread::Builder::new()
+            .name("iterlit-csl-catalog".to_string())
+            .spawn(move || {
+                let res = search_csl_catalog(&styles_dir, &query, 40, false)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::CslCatalogLoaded {
+                    for_sidebar,
+                    result: res,
+                });
+            })
+            .ok();
+    }
+
+    fn spawn_csl_style_install(
+        &mut self,
+        style_id: String,
+        for_sidebar: bool,
+        set_as_default: bool,
+    ) {
+        let styles_dir = self.paths.styles_dir.clone();
+        let tx = self.bg_tx.clone();
+        std::thread::Builder::new()
+            .name("iterlit-csl-install".to_string())
+            .spawn(move || {
+                let res = install_csl_style(&styles_dir, &style_id).map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::CslStyleInstalled {
+                    for_sidebar,
+                    set_as_default,
+                    result: res,
+                });
+            })
+            .ok();
+    }
+
+    fn spawn_csl_file_import(
+        &mut self,
+        path: PathBuf,
+        for_sidebar: bool,
+        set_as_default: bool,
+    ) {
+        let styles_dir = self.paths.styles_dir.clone();
+        let tx = self.bg_tx.clone();
+        std::thread::Builder::new()
+            .name("iterlit-csl-import".to_string())
+            .spawn(move || {
+                let res = import_local_csl_file(&styles_dir, &path).map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::CslStyleInstalled {
+                    for_sidebar,
+                    set_as_default,
+                    result: res,
+                });
+            })
+            .ok();
     }
 
     fn spawn_upgrade_preprint(&mut self, pid: String) {
@@ -3664,6 +4025,7 @@ impl LitReaderApp {
                     }
                     let _ = tx.send(BgMessage::LibraryRefreshed);
                     let _ = tx.send(BgMessage::AutoCheckDuplicates);
+                    let _ = tx.send(BgMessage::AutoCheckRetractions(vec![pid.clone()]));
                     let _ = tx.send(BgMessage::Toast {
                         is_error: false,
                         text: format!("Upgraded preprint to published DOI {pub_doi}."),
@@ -4521,6 +4883,7 @@ impl eframe::App for LitReaderApp {
                         watched_folder_enabled: self.settings.watched_folder_enabled,
                         busy_label: self.busy_label.as_deref(),
                         duplicate_group_count: self.duplicate_group_count,
+                        default_citation_style: &self.settings.default_citation_style,
                     };
                     let actions = self.library_view.show(ui, &lib_ctx);
                     if !actions.is_empty() {
@@ -4608,6 +4971,78 @@ impl eframe::App for LitReaderApp {
         );
         if !modal_actions.is_empty() {
             self.handle_modal_actions(modal_actions);
+        }
+
+        // ---- Independent Word-Docked Companion Sidebar Viewport ----
+        let sidebar_actions = self.word_sidebar.show(
+            &ctx,
+            self.dark_mode,
+            &self.papers,
+            &self.collections,
+        );
+        for sact in sidebar_actions {
+            match sact {
+                WordSidebarAction::ResolveSessionCite {
+                    session_id,
+                    style_id,
+                    items,
+                } => {
+                    if let Some(ref bridge) = self.bridge {
+                        let _ = bridge.resolve_word_picker(
+                            &session_id,
+                            WordPickerResolution::InsertOrUpdate { style_id, items },
+                        );
+                    }
+                }
+                WordSidebarAction::ResolveSessionStyle {
+                    session_id,
+                    style_id,
+                } => {
+                    if let Some(ref bridge) = self.bridge {
+                        let _ = bridge.resolve_word_picker(
+                            &session_id,
+                            WordPickerResolution::ChangeStyle { style_id },
+                        );
+                    }
+                }
+                WordSidebarAction::CancelSession { session_id } => {
+                    if let Some(ref bridge) = self.bridge {
+                        let _ = bridge
+                            .resolve_word_picker(&session_id, WordPickerResolution::Cancel);
+                    }
+                }
+                WordSidebarAction::RunDirectWordCommand(cmd) => {
+                    if let Some(ref bridge) = self.bridge {
+                        bridge.queue_word_sidebar_command(cmd);
+                        spawn_trigger_word_apply_pending(&self.paths.data_dir);
+                    }
+                }
+                WordSidebarAction::OpenPaperInMainApp(pid) => {
+                    self.open_paper_tab(&pid, true);
+                    self.window_hidden_to_tray = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                WordSidebarAction::OpenMainApp => {
+                    self.window_hidden_to_tray = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                WordSidebarAction::SearchCslCatalog { query } => {
+                    self.spawn_csl_catalog_search(query, true);
+                }
+                WordSidebarAction::InstallAndApplyCslStyle { style_id } => {
+                    self.spawn_csl_style_install(style_id, true, false);
+                }
+                WordSidebarAction::ImportCslFile(path) => {
+                    self.spawn_csl_file_import(path, true, false);
+                }
+                WordSidebarAction::CopyText(text) => {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(text);
+                    }
+                }
+            }
         }
 
         let pal_ctx = PaletteContext {
@@ -4891,11 +5326,15 @@ fn spawn_background_verify_batch(
         .spawn(move || {
             let total = paper_ids.len();
             let mut pending_refresh = false;
+            let mut verified_pids: Vec<String> = Vec::new();
             for (idx, pid) in paper_ids.into_iter().enumerate() {
                 match verify_paper_metadata(&db, &pid, None, None, true) {
                     Ok(res) => {
                         if res.verified && auto_rename && res.paper.has_pdf {
                             let _ = rename_paper_pdf_clean(&db, &pdfs_dir, &pid);
+                        }
+                        if res.verified || res.paper.doi.is_some() || res.paper.pmid.is_some() {
+                            verified_pids.push(pid.clone());
                         }
                         pending_refresh = true;
                         if (idx + 1) % stride == 0 || idx + 1 == total {
@@ -4917,6 +5356,9 @@ fn spawn_background_verify_batch(
                 let _ = tx.send(BgMessage::LibraryRefreshed);
             }
             let _ = tx.send(BgMessage::AutoCheckDuplicates);
+            if !verified_pids.is_empty() {
+                let _ = tx.send(BgMessage::AutoCheckRetractions(verified_pids));
+            }
         });
 }
 

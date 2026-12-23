@@ -7,12 +7,15 @@ use egui::{
 };
 use crate::icons::{self, Icon};
 use lit_bridge::{WordPickerMode, WordPickerRequest};
-use lit_core::citation_styles::{format_document_citations, list_styles, short_authors_display};
+use lit_core::citation_styles::{
+    format_document_citations, get_style_info, list_installed_custom_styles, list_styles,
+    short_authors_display,
+};
 use lit_core::model_assets::PanelModelsStatus;
 use lit_core::models::{
-    AppSettingsData, BackupEntry, CollectionItem, DuplicateGroupItem, PaperSummary,
-    SmartCollectionItem, SmartCollectionRules, WordCitationCluster, WordCitationItem,
-    default_highlight_labels, highlight_rgb_f32,
+    AppSettingsData, BackupEntry, CollectionItem, CslCatalogEntry, DuplicateGroupItem,
+    PaperSummary, SmartCollectionItem, SmartCollectionRules, WordCitationCluster,
+    WordCitationItem, default_highlight_labels, highlight_rgb_f32,
 };
 
 const HIGHLIGHT_COLOR_IDS: [&str; 6] = ["yellow", "green", "blue", "pink", "orange", "purple"];
@@ -75,6 +78,29 @@ pub enum ModalAction {
         merge_ids: Vec<String>,
     },
     MergeAllDuplicates(Vec<(String, Vec<String>)>),
+    /// Delete a duplicate entry directly from the Duplicates modal.
+    /// `delete_reference = true` removes the DB entry & PDF files from disk;
+    /// `delete_reference = false` deletes only the attached main PDF file.
+    DeleteDuplicatePaper {
+        paper_id: String,
+        delete_reference: bool,
+    },
+    SearchCslCatalog {
+        query: String,
+        for_sidebar: bool,
+    },
+    InstallCslStyle {
+        style_id: String,
+        set_as_default: bool,
+    },
+    ImportCslFile {
+        path: PathBuf,
+        set_as_default: bool,
+    },
+    RemoveCslStyle {
+        style_id: String,
+    },
+    CheckRetractionsNow,
     SaveSmartCollection {
         id: Option<String>,
         name: String,
@@ -109,6 +135,13 @@ pub struct SettingsModalState {
     pub models_downloading: bool,
     pub models_download_progress: Option<f32>,
     pub models_download_label: Option<String>,
+    pub styles_dir: Option<PathBuf>,
+    pub style_filter_query: String,
+    pub csl_catalog_query: String,
+    pub csl_catalog_results: Vec<CslCatalogEntry>,
+    pub csl_catalog_loading: bool,
+    pub csl_catalog_error: Option<String>,
+    pub csl_installing_id: Option<String>,
     pub status_message: Option<(bool, String)>, // (is_error, message)
     pub busy: bool,
 }
@@ -136,6 +169,13 @@ impl Default for SettingsModalState {
             models_downloading: false,
             models_download_progress: None,
             models_download_label: None,
+            styles_dir: None,
+            style_filter_query: String::new(),
+            csl_catalog_query: String::new(),
+            csl_catalog_results: Vec::new(),
+            csl_catalog_loading: false,
+            csl_catalog_error: None,
+            csl_installing_id: None,
             status_message: None,
             busy: false,
         }
@@ -564,7 +604,296 @@ impl SettingsModalState {
                                 &mut self.draft.auto_check_duplicates,
                                 "Automatically check for duplicates in the background when adding new papers",
                             );
+                            ui.horizontal_wrapped(|ui| {
+                                ui.checkbox(
+                                    &mut self.draft.auto_check_retractions,
+                                    "Automatically check new papers against Retraction Watch (lightweight online lookup)",
+                                )
+                                .on_hover_text(
+                                    "Uses batched Crossref Retraction Watch + OpenAlex + Europe PMC lookups (zero bulk downloads) to flag retractions & expressions of concern.",
+                                );
+                                if ui
+                                    .add_enabled(
+                                        !self.busy,
+                                        egui::Button::new("Check Library Now").small(),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(ModalAction::CheckRetractionsNow);
+                                }
+                            });
                         });
+
+                        // ---- Section 3b: Bibliography & Citation Styles (CSL) ----
+                        let cur_style_info = get_style_info(&self.draft.default_citation_style);
+                        let all_styles = list_styles();
+                        let csl_badge = format!("{} styles offline", all_styles.len());
+                        section_card(
+                            ui,
+                            dark,
+                            "Bibliography & Citation Styles (CSL)",
+                            Some(csl_badge.as_str()),
+                            |ui| {
+                                ui.label(
+                                    RichText::new("Powers Quick Copy in IterLit and citations/bibliographies in Microsoft Word. Includes 80+ built-in official CSL styles offline plus 10,000+ journal styles installable on demand.")
+                                        .size(11.5)
+                                        .color(muted),
+                                );
+
+                                // Default style selector with filter
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.label(RichText::new("Default Style:").size(12.0).strong());
+                                    ComboBox::from_id_salt("lit_settings_default_csl_combo")
+                                        .selected_text(RichText::new(&cur_style_info.name).size(12.0))
+                                        .width(265.0)
+                                        .show_ui(ui, |ui| {
+                                            ui.add(
+                                                TextEdit::singleline(&mut self.style_filter_query)
+                                                    .hint_text("Filter styles...")
+                                                    .desired_width(245.0),
+                                            );
+                                            ui.separator();
+                                            let fq = self.style_filter_query.trim().to_ascii_lowercase();
+                                            let tokens: Vec<&str> = fq.split_whitespace().collect();
+                                            for st in &all_styles {
+                                                if !tokens.is_empty() {
+                                                    let hay = format!("{} {} {}", st.name, st.id, st.category)
+                                                        .to_ascii_lowercase();
+                                                    if !tokens.iter().all(|t| hay.contains(t)) {
+                                                        continue;
+                                                    }
+                                                }
+                                                let tag = if st.source == "installed" {
+                                                    " ★"
+                                                } else {
+                                                    ""
+                                                };
+                                                ui.selectable_value(
+                                                    &mut self.draft.default_citation_style,
+                                                    st.id.clone(),
+                                                    format!("{}{} ({})", st.name, tag, st.category),
+                                                );
+                                            }
+                                        });
+                                    if ui
+                                        .add_enabled(!self.busy, egui::Button::new("Import .csl..."))
+                                        .on_hover_text("Import any custom CSL 1.0 journal style file from disk")
+                                        .clicked()
+                                        && let Some(path) = rfd::FileDialog::new()
+                                            .set_title("Import Citation Style (.csl)")
+                                            .add_filter("CSL Style", &["csl", "xml"])
+                                            .pick_file()
+                                    {
+                                        actions.push(ModalAction::ImportCslFile {
+                                            path,
+                                            set_as_default: true,
+                                        });
+                                    }
+                                    if let Some(ref sdir) = self.styles_dir
+                                        && ui.button("Styles Folder").clicked()
+                                    {
+                                        actions.push(ModalAction::OpenPath(sdir.clone()));
+                                    }
+                                });
+
+                                // Live preview card for the currently chosen style
+                                let prev_bg = if dark {
+                                    Color32::from_rgb(22, 28, 42)
+                                } else {
+                                    Color32::from_rgb(241, 245, 249)
+                                };
+                                Frame::new()
+                                    .fill(prev_bg)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .inner_margin(Margin::symmetric(8, 6))
+                                    .show(ui, |ui| {
+                                        ui.set_width(ui.available_width());
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "In-text: {}",
+                                                cur_style_info.example_intext
+                                            ))
+                                            .size(11.5)
+                                            .color(accent),
+                                        );
+                                        ui.label(
+                                            RichText::new(&cur_style_info.example_bib)
+                                                .size(11.0)
+                                                .color(muted),
+                                        );
+                                    });
+
+                                // Online 10,000+ CSL Repository Search
+                                ui.add_space(2.0);
+                                ui.label(
+                                    RichText::new("Install Additional Journal Styles (10,000+ Official CSL Repository)")
+                                        .size(11.5)
+                                        .strong(),
+                                );
+                                ui.horizontal(|ui| {
+                                    let q_w = (ui.available_width() - 92.0).max(160.0);
+                                    let resp = ui.add(
+                                        TextEdit::singleline(&mut self.csl_catalog_query)
+                                            .hint_text("Search e.g. Nature Genetics, Neuron, JACS, NEJM, BMJ...")
+                                            .desired_width(q_w),
+                                    );
+                                    let enter_pressed = resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(Key::Enter));
+                                    let can_search = !self.csl_catalog_loading
+                                        && !self.csl_catalog_query.trim().is_empty();
+                                    if (enter_pressed && can_search)
+                                        || ui
+                                            .add_enabled(
+                                                can_search,
+                                                egui::Button::new(if self.csl_catalog_loading {
+                                                    "Searching..."
+                                                } else {
+                                                    "Search"
+                                                }),
+                                            )
+                                            .clicked()
+                                    {
+                                        self.csl_catalog_loading = true;
+                                        self.csl_catalog_error = None;
+                                        actions.push(ModalAction::SearchCslCatalog {
+                                            query: self.csl_catalog_query.trim().to_string(),
+                                            for_sidebar: false,
+                                        });
+                                    }
+                                });
+
+                                if let Some(ref err) = self.csl_catalog_error {
+                                    ui.label(
+                                        RichText::new(err)
+                                            .size(11.0)
+                                            .color(danger_red(dark)),
+                                    );
+                                } else if !self.csl_catalog_results.is_empty() {
+                                    ScrollArea::vertical()
+                                        .id_salt("lit_settings_csl_catalog_scroll")
+                                        .max_height(150.0)
+                                        .show(ui, |ui| {
+                                            ui.spacing_mut().item_spacing.y = 4.0;
+                                            for entry in &self.csl_catalog_results {
+                                                let installing = self
+                                                    .csl_installing_id
+                                                    .as_deref()
+                                                    == Some(entry.id.as_str());
+                                                ui.horizontal(|ui| {
+                                                    ui.vertical(|ui| {
+                                                        ui.label(
+                                                            RichText::new(truncate_chars(
+                                                                &entry.title,
+                                                                56,
+                                                            ))
+                                                            .size(11.5)
+                                                            .strong(),
+                                                        );
+                                                        ui.label(
+                                                            RichText::new(format!(
+                                                                "{}{}",
+                                                                entry.category,
+                                                                if entry.dependent {
+                                                                    " · journal alias"
+                                                                } else {
+                                                                    ""
+                                                                }
+                                                            ))
+                                                            .size(10.0)
+                                                            .color(muted),
+                                                        );
+                                                    });
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            if entry.installed {
+                                                                if ui.small_button("Use Default").clicked() {
+                                                                    self.draft.default_citation_style =
+                                                                        entry.id.clone();
+                                                                }
+                                                            } else if ui
+                                                                .add_enabled(
+                                                                    !installing && self.csl_installing_id.is_none(),
+                                                                    egui::Button::new(if installing {
+                                                                        "Installing..."
+                                                                    } else {
+                                                                        "Install"
+                                                                    })
+                                                                    .small(),
+                                                                )
+                                                                .clicked()
+                                                            {
+                                                                self.csl_installing_id =
+                                                                    Some(entry.id.clone());
+                                                                actions.push(
+                                                                    ModalAction::InstallCslStyle {
+                                                                        style_id: entry.id.clone(),
+                                                                        set_as_default: true,
+                                                                    },
+                                                                );
+                                                            }
+                                                        },
+                                                    );
+                                                });
+                                            }
+                                        });
+                                }
+
+                                // User-installed custom `.csl` styles management
+                                if let Some(ref sdir) = self.styles_dir {
+                                    let custom = list_installed_custom_styles(sdir);
+                                    if !custom.is_empty() {
+                                        ui.add_space(2.0);
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Installed Custom Styles ({})",
+                                                custom.len()
+                                            ))
+                                            .size(11.0)
+                                            .strong()
+                                            .color(muted),
+                                        );
+                                        for st in &custom {
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(truncate_chars(&st.name, 48))
+                                                        .size(11.0),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!("({})", st.category))
+                                                        .size(10.5)
+                                                        .color(muted),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if ui
+                                                            .small_button(
+                                                                RichText::new("Remove")
+                                                                    .color(danger_red(dark)),
+                                                            )
+                                                            .clicked()
+                                                        {
+                                                            actions.push(
+                                                                ModalAction::RemoveCslStyle {
+                                                                    style_id: st.id.clone(),
+                                                                },
+                                                            );
+                                                        }
+                                                        if self.draft.default_citation_style != st.id
+                                                            && ui.small_button("Use").clicked()
+                                                        {
+                                                            self.draft.default_citation_style =
+                                                                st.id.clone();
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                        }
+                                    }
+                                }
+                            },
+                        );
 
                         // ---- Section 4: Named Highlight Colors ----
                         section_card(ui, dark, "Named Highlight Colors", None, |ui| {
@@ -1511,6 +1840,8 @@ pub struct DuplicatesModalState {
     pub open: bool,
     pub groups: Vec<DuplicateGroupItem>,
     pub keep_by_group: BTreeMap<usize, String>,
+    pub confirm_delete_id: Option<String>,
+    pub confirm_delete_pdf_only_id: Option<String>,
     pub loading: bool,
     pub status_message: Option<(bool, String)>,
 }
@@ -1525,11 +1856,15 @@ impl DuplicatesModalState {
         self.loading = true;
         self.groups.clear();
         self.keep_by_group.clear();
+        self.confirm_delete_id = None;
+        self.confirm_delete_pdf_only_id = None;
         self.status_message = None;
     }
 
     pub fn set_groups(&mut self, groups: Vec<DuplicateGroupItem>) {
         self.keep_by_group.clear();
+        self.confirm_delete_id = None;
+        self.confirm_delete_pdf_only_id = None;
         for (idx, g) in groups.iter().enumerate() {
             if let Some(first) = g.papers.first() {
                 self.keep_by_group.insert(idx, first.paper_id.clone());
@@ -1604,7 +1939,7 @@ impl DuplicatesModalState {
                     });
                 });
                 ui.label(
-                    RichText::new("Choose the primary record to Keep; metadata, tags, collections, highlights, notes, supplements, and PDFs from duplicates are merged safely.")
+                    RichText::new("Choose the primary record to Keep to merge metadata, notes & PDFs safely, or delete unwanted duplicate entries / PDF files directly.")
                         .size(11.5)
                         .color(muted),
                 );
@@ -1804,6 +2139,119 @@ impl DuplicatesModalState {
                                                                 .color(muted),
                                                             );
                                                         });
+
+                                                        // Right-aligned direct Delete Entry / Delete PDF controls
+                                                        ui.with_layout(
+                                                            Layout::right_to_left(Align::Center),
+                                                            |ui| {
+                                                                let red = danger_red(dark);
+                                                                let amber = Color32::from_rgb(217, 119, 6);
+                                                                let is_confirm_del = self
+                                                                    .confirm_delete_id
+                                                                    .as_deref()
+                                                                    == Some(p.paper_id.as_str());
+                                                                let is_confirm_pdf = self
+                                                                    .confirm_delete_pdf_only_id
+                                                                    .as_deref()
+                                                                    == Some(p.paper_id.as_str());
+
+                                                                if is_confirm_del {
+                                                                    if ui.small_button("Cancel").clicked() {
+                                                                        self.confirm_delete_id = None;
+                                                                    }
+                                                                    let confirm_lbl = if p.has_pdf {
+                                                                        "Delete + PDF"
+                                                                    } else {
+                                                                        "Delete Entry"
+                                                                    };
+                                                                    let cbtn = egui::Button::new(
+                                                                        RichText::new(confirm_lbl)
+                                                                            .size(10.5)
+                                                                            .color(Color32::WHITE)
+                                                                            .strong(),
+                                                                    )
+                                                                    .fill(Color32::from_rgb(220, 38, 38))
+                                                                    .small();
+                                                                    if ui.add(cbtn).clicked() {
+                                                                        self.confirm_delete_id = None;
+                                                                        actions.push(
+                                                                            ModalAction::DeleteDuplicatePaper {
+                                                                                paper_id: p.paper_id.clone(),
+                                                                                delete_reference: true,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                } else if is_confirm_pdf {
+                                                                    if ui.small_button("Cancel").clicked() {
+                                                                        self.confirm_delete_pdf_only_id = None;
+                                                                    }
+                                                                    let cbtn = egui::Button::new(
+                                                                        RichText::new("Confirm PDF Delete")
+                                                                            .size(10.5)
+                                                                            .color(Color32::WHITE)
+                                                                            .strong(),
+                                                                    )
+                                                                    .fill(amber)
+                                                                    .small();
+                                                                    if ui.add(cbtn).clicked() {
+                                                                        self.confirm_delete_pdf_only_id = None;
+                                                                        actions.push(
+                                                                            ModalAction::DeleteDuplicatePaper {
+                                                                                paper_id: p.paper_id.clone(),
+                                                                                delete_reference: false,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                } else {
+                                                                    let del_btn = egui::Button::new(
+                                                                        RichText::new("Delete")
+                                                                            .size(10.5)
+                                                                            .color(red),
+                                                                    )
+                                                                    .stroke(Stroke::new(
+                                                                        1.0,
+                                                                        red.gamma_multiply(0.45),
+                                                                    ))
+                                                                    .small();
+                                                                    if ui
+                                                                        .add(del_btn)
+                                                                        .on_hover_text(if p.has_pdf {
+                                                                            "Delete this duplicate reference and its PDF file(s) from disk"
+                                                                        } else {
+                                                                            "Delete this duplicate reference entry"
+                                                                        })
+                                                                        .clicked()
+                                                                    {
+                                                                        self.confirm_delete_pdf_only_id = None;
+                                                                        self.confirm_delete_id =
+                                                                            Some(p.paper_id.clone());
+                                                                    }
+                                                                    if p.has_pdf
+                                                                        && ui
+                                                                            .add(
+                                                                                egui::Button::new(
+                                                                                    RichText::new("Delete PDF")
+                                                                                        .size(10.5)
+                                                                                        .color(amber),
+                                                                                )
+                                                                                .stroke(Stroke::new(
+                                                                                    1.0,
+                                                                                    amber.gamma_multiply(0.45),
+                                                                                ))
+                                                                                .small(),
+                                                                            )
+                                                                            .on_hover_text(
+                                                                                "Delete only the PDF file from disk (keeps this metadata entry)",
+                                                                            )
+                                                                            .clicked()
+                                                                    {
+                                                                        self.confirm_delete_id = None;
+                                                                        self.confirm_delete_pdf_only_id =
+                                                                            Some(p.paper_id.clone());
+                                                                    }
+                                                                }
+                                                            },
+                                                        );
                                                     });
                                                 });
                                         }
@@ -3318,6 +3766,7 @@ mod tests {
         st.open_for_request(WordPickerRequest {
             session_id: "sess_1".to_string(),
             mode: WordPickerMode::Cite,
+            doc_name: "draft.docx".to_string(),
             style_id: "nature".to_string(),
             active_cluster_id: None,
             initial_items: vec![WordCitationItem {
@@ -3325,6 +3774,7 @@ mod tests {
                 ..Default::default()
             }],
             cited_paper_ids: vec!["p_qiu".to_string()],
+            has_bib: false,
         });
 
         let ctx = Context::default();
@@ -3343,13 +3793,63 @@ mod tests {
         st.open_for_request(WordPickerRequest {
             session_id: "sess_2".to_string(),
             mode: WordPickerMode::Style,
+            doc_name: "draft.docx".to_string(),
             style_id: "apa".to_string(),
             active_cluster_id: None,
             initial_items: Vec::new(),
             cited_paper_ids: Vec::new(),
+            has_bib: false,
         });
         let mut out2 = ctx.run_ui(raw, |ui| {
             let _ = st.show(ui.ctx(), &papers, &[]);
+        });
+        out2.textures_delta.clear();
+        assert!(!out2.shapes.is_empty());
+    }
+
+    #[test]
+    fn duplicates_modal_confirm_delete_states_render_cleanly() {
+        let mut st = DuplicatesModalState::new();
+        st.open = true;
+        st.set_groups(vec![DuplicateGroupItem {
+            reason: "Matching DOI".into(),
+            similarity: 1.0,
+            papers: vec![
+                PaperSummary {
+                    paper_id: "dup_1".into(),
+                    title: "Alpha Paper".into(),
+                    has_pdf: true,
+                    filename: "Alpha_2024.pdf".into(),
+                    ..Default::default()
+                },
+                PaperSummary {
+                    paper_id: "dup_2".into(),
+                    title: "Alpha Paper".into(),
+                    has_pdf: true,
+                    filename: "Alpha_2024_copy.pdf".into(),
+                    ..Default::default()
+                },
+            ],
+        }]);
+        st.confirm_delete_id = Some("dup_2".into());
+
+        let ctx = Context::default();
+        crate::theme::apply_theme(&ctx, false);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(1200.0, 800.0),
+        ));
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let _ = st.show(ui.ctx());
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+
+        st.confirm_delete_id = None;
+        st.confirm_delete_pdf_only_id = Some("dup_1".into());
+        let mut out2 = ctx.run_ui(raw, |ui| {
+            let _ = st.show(ui.ctx());
         });
         out2.textures_delta.clear();
         assert!(!out2.shapes.is_empty());

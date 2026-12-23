@@ -2995,6 +2995,13 @@ impl Database {
                 "auto_download_on_add" => s.auto_download_on_add = parse_bool(&v),
                 "auto_rename_pdfs" => s.auto_rename_pdfs = parse_bool(&v),
                 "auto_check_duplicates" => s.auto_check_duplicates = parse_bool(&v),
+                "auto_check_retractions" => s.auto_check_retractions = parse_bool(&v),
+                "default_citation_style" => {
+                    let trimmed = v.trim();
+                    if !trimmed.is_empty() {
+                        s.default_citation_style = trimmed.to_string();
+                    }
+                }
                 "auto_backup_enabled" => s.auto_backup_enabled = parse_bool(&v),
                 "sync_folder_enabled" => s.sync_folder_enabled = parse_bool(&v),
                 "sync_folder_path" => s.sync_folder_path = v,
@@ -3043,13 +3050,21 @@ impl Database {
             crate::models::sanitize_mouse_scroll_speed(settings.mouse_scroll_speed)
         );
 
-        let pairs: [(&str, &str); 16] = [
+        let default_style = if settings.default_citation_style.trim().is_empty() {
+            "nature"
+        } else {
+            settings.default_citation_style.trim()
+        };
+
+        let pairs: [(&str, &str); 18] = [
             ("watched_folder_enabled", bool_str(settings.watched_folder_enabled)),
             ("watched_folder_path", settings.watched_folder_path.trim()),
             ("clipper_enabled", bool_str(settings.clipper_enabled)),
             ("auto_download_on_add", bool_str(settings.auto_download_on_add)),
             ("auto_rename_pdfs", bool_str(settings.auto_rename_pdfs)),
             ("auto_check_duplicates", bool_str(settings.auto_check_duplicates)),
+            ("auto_check_retractions", bool_str(settings.auto_check_retractions)),
+            ("default_citation_style", default_style),
             ("auto_backup_enabled", bool_str(settings.auto_backup_enabled)),
             ("sync_folder_enabled", bool_str(settings.sync_folder_enabled)),
             ("sync_folder_path", settings.sync_folder_path.trim()),

@@ -38,16 +38,50 @@ pub enum WordPickerMode {
     Style,
 }
 
-/// Request sent from the Global Word Plugin (`IterLit.dotm`) to open the native Quick Cite
-/// or Citation Style picker inside IterLit.
+/// Snapshot of the active Microsoft Word document's IterLit citation state.
+#[derive(Debug, Clone, Default)]
+pub struct WordDocSnapshot {
+    pub doc_name: String,
+    pub style_id: String,
+    pub active_cluster_id: Option<String>,
+    pub active_cluster_items: Vec<WordCitationItem>,
+    pub cited_paper_ids: Vec<String>,
+    pub has_bib: bool,
+}
+
+/// Request sent from the Global Word Plugin (`IterLit.dotm`) to open the docked
+/// IterLit Cite sidebar focused on Citation or Style mode.
 #[derive(Debug, Clone)]
 pub struct WordPickerRequest {
     pub session_id: String,
     pub mode: WordPickerMode,
+    pub doc_name: String,
     pub style_id: String,
     pub active_cluster_id: Option<String>,
     pub initial_items: Vec<WordCitationItem>,
     pub cited_paper_ids: Vec<String>,
+    pub has_bib: bool,
+}
+
+/// Command queued by the docked IterLit Cite sidebar to execute directly inside
+/// the active Microsoft Word document via `IterLit_ApplyPending`.
+#[derive(Debug, Clone)]
+pub enum WordSidebarCommand {
+    InsertOrUpdate {
+        style_id: String,
+        items: Vec<WordCitationItem>,
+        edit_cluster_id: Option<String>,
+    },
+    ChangeStyle {
+        style_id: String,
+    },
+    InsertBibliography {
+        style_id: String,
+    },
+    Refresh {
+        style_id: Option<String>,
+    },
+    SyncState,
 }
 
 /// User's decision returned from the native Quick Cite / Style picker back to Word.
@@ -99,9 +133,10 @@ pub struct WordDocClusterMeta {
     pub items: Vec<WordCitationItem>,
 }
 
-/// Active pending session between Microsoft Word (`IterLit.dotm`) and IterLit's Quick Cite UI.
+/// Active pending session between Microsoft Word (`IterLit.dotm`) and IterLit's Cite Sidebar.
 pub struct WordVbaSession {
     pub mode: WordPickerMode,
+    pub doc_name: String,
     pub active_cluster_id: Option<String>,
     pub order: Vec<String>,
     pub has_bib: bool,
@@ -114,6 +149,7 @@ pub struct WordVbaSession {
 #[derive(Default)]
 pub struct WordVbaSessionStore {
     pub sessions: Mutex<HashMap<String, WordVbaSession>>,
+    pub pending_sidebar_cmd: Mutex<Option<(WordSidebarCommand, Instant)>>,
 }
 
 impl WordVbaSessionStore {
@@ -145,6 +181,20 @@ impl WordVbaSessionStore {
         }
         false
     }
+
+    pub fn queue_sidebar_command(&self, cmd: WordSidebarCommand) {
+        let mut guard = self.pending_sidebar_cmd.lock();
+        *guard = Some((cmd, Instant::now()));
+    }
+
+    pub fn take_sidebar_command(&self) -> Option<WordSidebarCommand> {
+        let mut guard = self.pending_sidebar_cmd.lock();
+        let (cmd, ts) = guard.take()?;
+        if Instant::now().duration_since(ts) > Duration::from_secs(30) {
+            return None;
+        }
+        Some(cmd)
+    }
 }
 
 /// Events emitted by the embedded HTTP/HTTPS bridge to notify the native desktop UI
@@ -155,6 +205,11 @@ pub enum BridgeEvent {
     OpenPaperInApp { paper_id: String },
     FocusAppWindow,
     WordPickerRequested(WordPickerRequest),
+    WordSidebarToggle { snapshot: WordDocSnapshot },
+    WordDocStateUpdated {
+        snapshot: WordDocSnapshot,
+        status_msg: Option<String>,
+    },
 }
 
 /// Shared application state accessible from all embedded HTTP/HTTPS route handlers.
@@ -220,6 +275,12 @@ impl BridgeHandle {
         resolution: WordPickerResolution,
     ) -> bool {
         self.state.word_vba_sessions.resolve(session_id, resolution)
+    }
+
+    /// Queue a direct sidebar command (`InsertOrUpdate`, `ChangeStyle`, `InsertBibliography`,
+    /// `Refresh`, `SyncState`) to be pulled by `IterLit_ApplyPending` in Word.
+    pub fn queue_word_sidebar_command(&self, cmd: WordSidebarCommand) {
+        self.state.word_vba_sessions.queue_sidebar_command(cmd);
     }
 }
 
@@ -304,7 +365,9 @@ async fn api_events(
                 });
                 Some(Ok(Event::default().data(payload.to_string())))
             }
-            Ok(BridgeEvent::WordPickerRequested(_)) => None,
+            Ok(BridgeEvent::WordPickerRequested(_))
+            | Ok(BridgeEvent::WordSidebarToggle { .. })
+            | Ok(BridgeEvent::WordDocStateUpdated { .. }) => None,
             Err(BroadcastStreamRecvError::Lagged(_)) => {
                 let rev = SSE_REVISION.load(Ordering::Relaxed);
                 let payload = json!({
@@ -395,6 +458,7 @@ pub fn start_embedded_bridge(
     pdf_engine: Option<PdfEngine>,
 ) -> Result<BridgeHandle> {
     tls::ensure_rustls_crypto_provider();
+    lit_core::set_styles_dir(paths.styles_dir.clone());
 
     let http_port = parse_env_port("ITERLIT_PORT", "LITREADER_PORT", 8000);
     let https_port = parse_env_port("ITERLIT_HTTPS_PORT", "LITREADER_HTTPS_PORT", 8443);

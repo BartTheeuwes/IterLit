@@ -166,11 +166,38 @@
             </div>
           </div>
 
-          <div class="section-heading">Citation Style (11 Journal Presets)</div>
+          <div class="section-heading">Citation Style (CSL)</div>
           <p class="section-sub">
-            Switching styles instantly reformats every in-text citation and the bibliography in your document.
+            80+ built-in styles offline, plus 10,000+ journal styles installable on demand from the official CSL repository.
           </p>
+          <div class="search-box style-search-box">
+            <span class="search-icon">⌕</span>
+            <input
+              id="style-search-input"
+              type="text"
+              placeholder="Filter built-in &amp; installed styles (e.g. Nature, APA, Lancet)…"
+              autocomplete="off"
+            />
+          </div>
           <div id="styles-list" class="styles-list"></div>
+
+          <div class="card catalog-card">
+            <div class="card-title">Find More Journal Styles (10,000+ CSL)</div>
+            <p class="card-desc">
+              Search the official Zotero / CSL repository and install any journal style in one click.
+            </p>
+            <div class="catalog-search-row">
+              <input
+                id="catalog-search-input"
+                type="text"
+                class="select-input"
+                placeholder="e.g. Nature Genetics, Neuron, JACS, BMJ…"
+                autocomplete="off"
+              />
+              <button id="btn-search-catalog" class="btn-secondary btn-sm">Search</button>
+            </div>
+            <div id="catalog-results" class="catalog-results hidden"></div>
+          </div>
         </div>
       </section>
 

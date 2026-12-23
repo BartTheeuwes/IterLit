@@ -5,11 +5,18 @@
       <tab id="iterlitTab" label="IterLit" insertAfterMso="TabReferences">
         <group id="iterlitCiteGroup" label="Citations">
           <button
+            id="iterlitSidebarBtn"
+            label="IterLit Sidebar"
+            size="large"
+            image="iterlit32"
+            supertip="Open or close the docked IterLit Cite sidebar beside Microsoft Word (without opening the main IterLit window)."
+            onAction="IterLitCite.IterLit_ToggleSidebar" />
+          <button
             id="iterlitAddEditBtn"
             label="Add / Edit Citation"
             size="large"
-            image="iterlit32"
-            supertip="Insert a new citation at the cursor, or edit the citation your cursor is currently inside."
+            imageMso="CitationInsert"
+            supertip="Open the docked IterLit sidebar to insert a new citation at the cursor, or edit the citation your cursor is currently inside."
             onAction="IterLitCite.IterLit_AddEditCitation" />
           <button
             id="iterlitBibBtn"

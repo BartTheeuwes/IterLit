@@ -1,3 +1,10 @@
+//! Lightweight Retraction Watch & preprint-to-published publication alerts.
+//!
+//! Zero bulk CSV downloads: queries Crossref's official Retraction Watch integration
+//! (`updated-by` with `source: "retraction-watch"` / `"publisher"`) in compact batched
+//! HTTP requests (20 DOIs/call), supplemented by batched OpenAlex `is_retracted` checks
+//! and batched Europe PMC PMID checks for papers without DOIs.
+
 use crate::metadata::{http_client, sequence_similarity};
 use crate::models::{PaperAlertUpdate, PaperSummary};
 use once_cell::sync::Lazy;
@@ -167,6 +174,396 @@ pub fn is_non_journal_published_candidate(
     false
 }
 
+/* ==================== Lightweight Retraction Watch Parsing & Batched Lookups ==================== */
+
+/// Structured retraction / expression-of-concern notice extracted from Crossref (Retraction Watch
+/// or Publisher) or Europe PMC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RetractionMatch {
+    /// `"Retracted"`, `"Withdrawn"`, or `"Expression of Concern"`.
+    pub kind: String,
+    /// `"Retraction Watch"`, `"Publisher (CrossRef)"`, or `"PubMed / Europe PMC"`.
+    pub source: String,
+    /// ISO date string if known (e.g. `"2021-05-15"`).
+    pub date: String,
+    /// Notice DOI if reported.
+    pub notice_doi: String,
+    /// Optional human-readable notice title or extra details.
+    pub detail: String,
+}
+
+impl RetractionMatch {
+    pub fn format_note(&self) -> String {
+        let mut head = self.kind.clone();
+        let mut meta = Vec::new();
+        if !self.source.is_empty() {
+            meta.push(self.source.clone());
+        }
+        if !self.date.is_empty() {
+            meta.push(self.date.clone());
+        }
+        if !meta.is_empty() {
+            head.push_str(&format!(" ({})", meta.join(" · ")));
+        }
+        if !self.detail.is_empty() {
+            head.push_str(&format!(" — {}", self.detail));
+        }
+        if !self.notice_doi.is_empty() {
+            head.push_str(&format!(" [Notice: https://doi.org/{}]", self.notice_doi));
+        }
+        if self.detail.is_empty() && self.notice_doi.is_empty() {
+            head.push_str(". Verify before citing.");
+        }
+        head
+    }
+}
+
+fn format_crossref_date_parts(val: Option<&Value>) -> String {
+    let Some(parts) = val
+        .and_then(|u| u.get("date-parts"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_array)
+    else {
+        return String::new();
+    };
+    let nums: Vec<i64> = parts.iter().filter_map(Value::as_i64).collect();
+    match nums.as_slice() {
+        [y, m, d, ..] => format!("{y:04}-{m:02}-{d:02}"),
+        [y, m] => format!("{y:04}-{m:02}"),
+        [y] => format!("{y:04}"),
+        _ => String::new(),
+    }
+}
+
+fn classify_update_kind(raw_type: &str, raw_label: &str) -> Option<(u8, &'static str)> {
+    let hay = format!(
+        "{} {}",
+        raw_type.to_ascii_lowercase(),
+        raw_label.to_ascii_lowercase()
+    );
+    if hay.contains("retract") {
+        Some((3, "Retracted"))
+    } else if hay.contains("withdraw") || hay.contains("remov") {
+        Some((2, "Withdrawn"))
+    } else if hay.contains("expression-of-concern") || hay.contains("expression of concern") {
+        Some((1, "Expression of Concern"))
+    } else {
+        None
+    }
+}
+
+/// Inspect a single Crossref work JSON object (`message` or an element of `message.items`)
+/// for Retraction Watch (`updated-by` with `source: "retraction-watch"`) as well as
+/// publisher-registered `updated-by`, `update-to`, and `relation.is-retracted-by` notices.
+pub fn parse_crossref_retraction_info(work: &Value) -> Option<RetractionMatch> {
+    let mut best: Option<(u8, RetractionMatch)> = None;
+
+    // 1. `updated-by` — primary home of Crossref's integrated Retraction Watch database!
+    if let Some(updated_by) = work.get("updated-by").and_then(Value::as_array) {
+        for upd in updated_by {
+            let rtype = upd.get("type").and_then(Value::as_str).unwrap_or("");
+            let label = upd.get("label").and_then(Value::as_str).unwrap_or("");
+            let Some((sev, kind)) = classify_update_kind(rtype, label) else {
+                continue;
+            };
+            let src_raw = upd.get("source").and_then(Value::as_str).unwrap_or("");
+            let is_rw = src_raw.to_ascii_lowercase().contains("retraction-watch");
+            let source = if is_rw {
+                "Retraction Watch"
+            } else {
+                "Publisher (CrossRef)"
+            };
+            // Prefer Retraction Watch over generic publisher record when severity ties
+            let rank = sev * 2 + u8::from(is_rw);
+            let date = format_crossref_date_parts(upd.get("updated"));
+            let notice_doi = norm_doi(upd.get("DOI").and_then(Value::as_str));
+            let cand = RetractionMatch {
+                kind: kind.to_string(),
+                source: source.to_string(),
+                date,
+                notice_doi,
+                detail: String::new(),
+            };
+            if best.as_ref().is_none_or(|(r, _)| rank > *r) {
+                best = Some((rank, cand));
+            }
+        }
+    }
+
+    // 2. `relation.is-retracted-by`
+    if best.is_none()
+        && let Some(rels) = work
+            .get("relation")
+            .and_then(|r| r.get("is-retracted-by"))
+            .and_then(Value::as_array)
+        && !rels.is_empty()
+    {
+        let notice_doi = rels
+            .first()
+            .and_then(|r| r.get("id"))
+            .and_then(Value::as_str)
+            .map(|s| norm_doi(Some(s)))
+            .unwrap_or_default();
+        best = Some((
+            6,
+            RetractionMatch {
+                kind: "Retracted".to_string(),
+                source: "Publisher (CrossRef)".to_string(),
+                date: String::new(),
+                notice_doi,
+                detail: String::new(),
+            },
+        ));
+    }
+
+    // 3. `update-to` (legacy publisher-side update pointers)
+    if best.is_none()
+        && let Some(updates) = work.get("update-to").and_then(Value::as_array)
+    {
+        for rel in updates {
+            let rtype = rel.get("type").and_then(Value::as_str).unwrap_or("");
+            let label = rel.get("label").and_then(Value::as_str).unwrap_or("");
+            if let Some((_, kind)) = classify_update_kind(rtype, label) {
+                let date = format_crossref_date_parts(rel.get("updated"));
+                let notice_doi = norm_doi(rel.get("DOI").and_then(Value::as_str));
+                best = Some((
+                    5,
+                    RetractionMatch {
+                        kind: kind.to_string(),
+                        source: "Publisher (CrossRef)".to_string(),
+                        date,
+                        notice_doi,
+                        detail: String::new(),
+                    },
+                ));
+                break;
+            }
+        }
+    }
+
+    best.map(|(_, m)| m)
+}
+
+/// Inspect a single Europe PMC search result JSON entry for PubMed retraction / expression-of-concern flags.
+pub fn parse_europepmc_retraction_info(item: &Value) -> Option<RetractionMatch> {
+    if let Some(pub_types) = item
+        .get("pubTypeList")
+        .and_then(|v| v.get("pubType"))
+        .and_then(Value::as_array)
+    {
+        for pt in pub_types.iter().filter_map(Value::as_str) {
+            let low = pt.to_ascii_lowercase();
+            if low.contains("retracted publication") {
+                return Some(RetractionMatch {
+                    kind: "Retracted".to_string(),
+                    source: "PubMed / Europe PMC".to_string(),
+                    date: String::new(),
+                    notice_doi: String::new(),
+                    detail: String::new(),
+                });
+            }
+            if low.contains("expression of concern") {
+                return Some(RetractionMatch {
+                    kind: "Expression of Concern".to_string(),
+                    source: "PubMed / Europe PMC".to_string(),
+                    date: String::new(),
+                    notice_doi: String::new(),
+                    detail: String::new(),
+                });
+            }
+        }
+    }
+    if let Some(cc_list) = item
+        .get("commentCorrectionList")
+        .and_then(|v| v.get("commentCorrection"))
+        .and_then(Value::as_array)
+    {
+        for cc in cc_list {
+            let ctype = cc
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if ctype.contains("retraction in") {
+                return Some(RetractionMatch {
+                    kind: "Retracted".to_string(),
+                    source: "PubMed / Europe PMC".to_string(),
+                    date: String::new(),
+                    notice_doi: String::new(),
+                    detail: String::new(),
+                });
+            }
+            if ctype.contains("expression of concern in") {
+                return Some(RetractionMatch {
+                    kind: "Expression of Concern".to_string(),
+                    source: "PubMed / Europe PMC".to_string(),
+                    date: String::new(),
+                    notice_doi: String::new(),
+                    detail: String::new(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn fetch_notice_title_crossref(
+    client: &reqwest::blocking::Client,
+    notice_doi: &str,
+) -> Option<String> {
+    if notice_doi.trim().is_empty() {
+        return None;
+    }
+    let url = format!(
+        "https://api.crossref.org/works/{}",
+        urlencoding::encode(notice_doi.trim())
+    );
+    let resp = client
+        .get(&url)
+        .query(&[("select", "title")])
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let json: Value = resp.json().ok()?;
+    let title = json
+        .get("message")
+        .and_then(|m| m.get("title"))
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)?;
+    let cleaned = HTML_TAG_RE.replace_all(title, " ");
+    let compact: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if compact.is_empty() {
+        None
+    } else if compact.chars().count() > 140 {
+        let mut short: String = compact.chars().take(139).collect();
+        short.push('…');
+        Some(short)
+    } else {
+        Some(compact)
+    }
+}
+
+/// Batched Crossref Retraction Watch lookup (20 DOIs per single HTTP call, ~0 MB local storage).
+fn batch_fetch_crossref_retractions(
+    client: &reqwest::blocking::Client,
+    unique_dois: &[String],
+) -> HashMap<String, RetractionMatch> {
+    let mut hits: HashMap<String, RetractionMatch> = HashMap::new();
+    for chunk in unique_dois.chunks(20) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let filter = chunk
+            .iter()
+            .map(|d| format!("doi:{d}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        let Ok(resp) = client
+            .get("https://api.crossref.org/works")
+            .query(&[
+                ("filter", filter),
+                ("select", "DOI,updated-by,update-to,relation".to_string()),
+                ("rows", chunk.len().max(25).to_string()),
+            ])
+            .send()
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(json) = resp.json::<Value>() else {
+            continue;
+        };
+        let Some(items) = json
+            .get("message")
+            .and_then(|m| m.get("items"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for work in items {
+            let d = norm_doi(work.get("DOI").and_then(Value::as_str));
+            if d.is_empty() {
+                continue;
+            }
+            if let Some(mut rm) = parse_crossref_retraction_info(work) {
+                if !rm.notice_doi.is_empty()
+                    && let Some(title) = fetch_notice_title_crossref(client, &rm.notice_doi)
+                {
+                    rm.detail = title;
+                }
+                hits.insert(d, rm);
+            }
+        }
+    }
+    hits
+}
+
+/// Lightweight batched Europe PMC lookup for papers with PMIDs (catches retractions on
+/// biomedical papers that lack DOIs or whose publisher didn't register a Crossref notice).
+fn batch_fetch_europepmc_retractions(
+    client: &reqwest::blocking::Client,
+    unique_pmids: &[String],
+) -> HashMap<String, RetractionMatch> {
+    let mut hits: HashMap<String, RetractionMatch> = HashMap::new();
+    for chunk in unique_pmids.chunks(20) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let q = chunk
+            .iter()
+            .map(|id| format!("EXT_ID:{id}"))
+            .collect::<Vec<_>>()
+            .join(" OR ");
+        let Ok(resp) = client
+            .get("https://www.ebi.ac.uk/europepmc/webservices/rest/search")
+            .query(&[
+                ("query", format!("({q}) AND SRC:MED")),
+                ("resultType", "core".to_string()),
+                ("format", "json".to_string()),
+                ("pageSize", chunk.len().max(25).to_string()),
+            ])
+            .send()
+        else {
+            continue;
+        };
+        if !resp.status().is_success() {
+            continue;
+        }
+        let Ok(json) = resp.json::<Value>() else {
+            continue;
+        };
+        let Some(results) = json
+            .get("resultList")
+            .and_then(|rl| rl.get("result"))
+            .and_then(Value::as_array)
+        else {
+            continue;
+        };
+        for item in results {
+            let pmid = item
+                .get("pmid")
+                .or_else(|| item.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            if pmid.is_empty() {
+                continue;
+            }
+            if let Some(rm) = parse_europepmc_retraction_info(item) {
+                hits.insert(pmid, rm);
+            }
+        }
+    }
+    hits
+}
+
 struct PublishedMatch {
     published_doi: String,
     published_journal: String,
@@ -265,10 +662,10 @@ fn find_published_version_openalex(
     best
 }
 
-/// Batch-check papers for:
-///   1. Retractions / Errata (via OpenAlex `is_retracted`, plus CrossRef fallback)
-///   2. Published peer-reviewed versions of preprints (bioRxiv / medRxiv / arXiv / Research Square)
-pub fn check_library_alerts(papers: &[PaperSummary]) -> HashMap<String, PaperAlertUpdate> {
+fn check_alerts_inner(
+    papers: &[PaperSummary],
+    include_preprint_updates: bool,
+) -> HashMap<String, PaperAlertUpdate> {
     let main_papers: Vec<&PaperSummary> = papers.iter().filter(|p| !p.is_supplement).collect();
     if main_papers.is_empty() {
         return HashMap::new();
@@ -277,19 +674,33 @@ pub fn check_library_alerts(papers: &[PaperSummary]) -> HashMap<String, PaperAle
     let Ok(client) = http_client(12) else {
         return HashMap::new();
     };
-    let cr_client = http_client(4).unwrap_or_else(|_| client.clone());
 
-    // 1. Batch fetch DOI records from OpenAlex (up to 35 DOIs per call)
-    let mut oa_by_doi: HashMap<String, Value> = HashMap::new();
-    let mut seen = HashSet::new();
+    // Collect unique DOIs and PMIDs
+    let mut seen_dois = HashSet::new();
     let mut unique_dois = Vec::new();
+    let mut seen_pmids = HashSet::new();
+    let mut unique_pmids = Vec::new();
     for p in &main_papers {
         let d = norm_doi(p.doi.as_deref());
-        if !d.is_empty() && seen.insert(d.clone()) {
+        if !d.is_empty() && seen_dois.insert(d.clone()) {
             unique_dois.push(d);
+        }
+        if let Some(ref pmid) = p.pmid {
+            let clean = pmid.trim();
+            if !clean.is_empty()
+                && clean.chars().all(|c| c.is_ascii_digit())
+                && seen_pmids.insert(clean.to_string())
+            {
+                unique_pmids.push(clean.to_string());
+            }
         }
     }
 
+    // 1. Batched Crossref Retraction Watch lookup (20 DOIs/request; reads `updated-by` `retraction-watch`)
+    let cr_retractions = batch_fetch_crossref_retractions(&client, &unique_dois);
+
+    // 2. Batched OpenAlex DOI lookup (35 DOIs/request; `is_retracted` + preprint type)
+    let mut oa_by_doi: HashMap<String, Value> = HashMap::new();
     for chunk in unique_dois.chunks(35) {
         let flt: String = chunk
             .iter()
@@ -321,6 +732,36 @@ pub fn check_library_alerts(papers: &[PaperSummary]) -> HashMap<String, PaperAle
         }
     }
 
+    // 3. Lightweight batched Europe PMC PMID check ONLY for papers not already flagged via DOI
+    let unchecked_pmids: Vec<String> = main_papers
+        .iter()
+        .filter_map(|p| {
+            let d = norm_doi(p.doi.as_deref());
+            let already = !d.is_empty()
+                && (cr_retractions.contains_key(&d)
+                    || oa_by_doi
+                        .get(&d)
+                        .and_then(|v| v.get("is_retracted"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false));
+            if already {
+                return None;
+            }
+            p.pmid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.chars().all(|c| c.is_ascii_digit()))
+                .map(String::from)
+        })
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let epmc_retractions = if !unchecked_pmids.is_empty() && !unique_pmids.is_empty() {
+        batch_fetch_europepmc_retractions(&client, &unchecked_pmids)
+    } else {
+        HashMap::new()
+    };
+
     let mut results = HashMap::new();
     for p in main_papers {
         let d = norm_doi(p.doi.as_deref());
@@ -329,67 +770,59 @@ pub fn check_library_alerts(papers: &[PaperSummary]) -> HashMap<String, PaperAle
         } else {
             oa_by_doi.get(&d)
         };
-        let mut is_retracted = w
+
+        let mut is_retracted = false;
+        let mut retraction_note = String::new();
+
+        // Priority 1: Crossref Retraction Watch / Publisher `updated-by` notice (richest metadata!)
+        if !d.is_empty()
+            && let Some(rm) = cr_retractions.get(&d)
+        {
+            is_retracted = true;
+            retraction_note = rm.format_note();
+        }
+        // Priority 2: OpenAlex `is_retracted`
+        else if w
             .and_then(|v| v.get("is_retracted"))
             .and_then(Value::as_bool)
-            .unwrap_or(false);
-        let mut retraction_note = if is_retracted {
-            "Flagged as retracted in OpenAlex. Verify before citing.".to_string()
-        } else {
-            String::new()
-        };
-
-        // CrossRef check for retraction update-to notice if OpenAlex didn't already flag it
-        if !is_retracted && !d.is_empty() {
-            let url = format!("https://api.crossref.org/works/{}", urlencoding::encode(&d));
-            if let Ok(cr) = cr_client.get(&url).send()
-                && cr.status().is_success()
-                && let Ok(json) = cr.json::<Value>()
-                && let Some(msg) = json.get("message")
-            {
-                if let Some(updates) = msg.get("update-to").and_then(Value::as_array) {
-                    for rel in updates {
-                        let rtype = rel
-                            .get("type")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_ascii_lowercase();
-                        if rtype.contains("retract") {
-                            is_retracted = true;
-                            retraction_note = "Retraction notice recorded in CrossRef.".to_string();
-                            break;
-                        }
-                    }
-                }
-                if !is_retracted
-                    && msg
-                        .get("relation")
-                        .and_then(|r| r.get("is-retracted-by"))
-                        .is_some()
-                {
-                    is_retracted = true;
-                    retraction_note = "Marked as retracted by publisher (CrossRef).".to_string();
-                }
-            }
+            .unwrap_or(false)
+        {
+            is_retracted = true;
+            retraction_note =
+                "Retracted (OpenAlex / Retraction Watch). Verify before citing.".to_string();
+        }
+        // Priority 3: Europe PMC / PubMed PMID check
+        else if let Some(pmid) = p.pmid.as_deref().map(str::trim)
+            && let Some(rm) = epmc_retractions.get(pmid)
+        {
+            is_retracted = true;
+            retraction_note = rm.format_note();
         }
 
-        let mut pub_doi = String::new();
-        let mut pub_journal = String::new();
-        let mut pub_year: Option<i32> = None;
+        let mut pub_doi = p.published_doi.clone();
+        let mut pub_journal = p.published_journal.clone();
+        let mut pub_year = p.published_year;
 
-        let w_type = w
-            .and_then(|v| v.get("type"))
-            .and_then(Value::as_str)
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_preprint = w_type == "preprint"
-            || is_preprint_doi_or_journal(p.doi.as_deref(), &p.journal, p.arxiv_id.as_deref());
-        if is_preprint && !p.title.trim().is_empty()
-            && let Some(pub_hit) = find_published_version_openalex(&client, &p.title, &d)
-        {
-            pub_doi = pub_hit.published_doi;
-            pub_journal = pub_hit.published_journal;
-            pub_year = pub_hit.published_year;
+        if include_preprint_updates {
+            pub_doi.clear();
+            pub_journal.clear();
+            pub_year = None;
+
+            let w_type = w
+                .and_then(|v| v.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            let is_preprint = w_type == "preprint"
+                || is_preprint_doi_or_journal(p.doi.as_deref(), &p.journal, p.arxiv_id.as_deref());
+            if is_preprint
+                && !p.title.trim().is_empty()
+                && let Some(pub_hit) = find_published_version_openalex(&client, &p.title, &d)
+            {
+                pub_doi = pub_hit.published_doi;
+                pub_journal = pub_hit.published_journal;
+                pub_year = pub_hit.published_year;
+            }
         }
 
         results.insert(
@@ -405,4 +838,18 @@ pub fn check_library_alerts(papers: &[PaperSummary]) -> HashMap<String, PaperAle
     }
 
     results
+}
+
+/// Batch-check papers for:
+///   1. Retractions / Expressions of Concern (via Crossref Retraction Watch `updated-by`,
+///      OpenAlex `is_retracted`, and Europe PMC PMID fallback)
+///   2. Published peer-reviewed versions of preprints (bioRxiv / medRxiv / arXiv / Research Square)
+pub fn check_library_alerts(papers: &[PaperSummary]) -> HashMap<String, PaperAlertUpdate> {
+    check_alerts_inner(papers, true)
+}
+
+/// Ultra-lightweight Retraction Watch check ONLY (skips preprint title search).
+/// Ideal for automatic silent background checks right after importing or verifying new papers.
+pub fn check_papers_retractions_only(papers: &[PaperSummary]) -> HashMap<String, PaperAlertUpdate> {
+    check_alerts_inner(papers, false)
 }

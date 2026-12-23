@@ -8,6 +8,10 @@ use egui::{
     TextFormat, Ui, Vec2, pos2, text::LayoutJob, vec2,
 };
 use egui_extras::{Column, TableBuilder};
+use lit_core::citation_styles::{
+    format_bibliography_entry, format_bibliography_list, format_intext_citation_list,
+    get_style_info,
+};
 use lit_core::models::{
     CollectionItem, MetadataUpdate, PaperSummary, SmartCollectionItem, SmartCollectionRules,
 };
@@ -152,6 +156,7 @@ pub struct LibraryViewContext<'a> {
     pub watched_folder_enabled: bool,
     pub busy_label: Option<&'a str>,
     pub duplicate_group_count: usize,
+    pub default_citation_style: &'a str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -752,6 +757,7 @@ impl LibraryViewState {
                         &filtered,
                         ctx_data.papers,
                         ctx_data.collections,
+                        ctx_data.default_citation_style,
                         &mut actions,
                     );
                 }
@@ -763,6 +769,7 @@ impl LibraryViewState {
                     &filtered,
                     fts_map.as_ref(),
                     &open_tab_set,
+                    ctx_data.default_citation_style,
                     &mut actions,
                 );
             });
@@ -1418,12 +1425,13 @@ impl LibraryViewState {
         draw_hairline(ui, side_w, pal.border);
         ui.add_space(7.0);
 
-        // 50/50 Export Footer: Export BibTeX | RIS
-        let exp_gap = 6.0;
-        let half_w = ((side_w - exp_gap) * 0.5).floor().max(64.0);
+        // Export Footer: Copy Bib (CSL) | BibTeX | RIS
+        let exp_gap = 5.0;
+        let third_w = ((side_w - exp_gap * 2.0) / 3.0).floor().max(52.0);
         let visible_ids = || -> Vec<String> {
             filtered.iter().map(|p| p.paper_id.clone()).collect()
         };
+        let style_name = get_style_info(ctx_data.default_citation_style).name;
         ui.allocate_ui_with_layout(
             vec2(side_w, 28.0),
             Layout::left_to_right(Align::Center),
@@ -1431,10 +1439,35 @@ impl LibraryViewState {
                 ui.spacing_mut().item_spacing.x = exp_gap;
                 if full_width_icon_button(
                     ui,
-                    half_w,
+                    third_w,
+                    28.0,
+                    Icon::Copy,
+                    "Copy Bib",
+                    pal.bg_subtle,
+                    subtle_hover,
+                    pal.text_secondary,
+                    Stroke::new(1.0, pal.border),
+                )
+                .on_hover_text(format!(
+                    "Copy formatted bibliography for visible papers ({style_name} CSL style)"
+                ))
+                .clicked()
+                {
+                    let vis_papers: Vec<PaperSummary> =
+                        filtered.iter().map(|p| (*p).clone()).collect();
+                    let (_, plain) =
+                        format_bibliography_list(&vis_papers, ctx_data.default_citation_style);
+                    if !plain.is_empty() {
+                        copy_to_clipboard(&plain);
+                        actions.push(LibraryAction::CopyText(plain));
+                    }
+                }
+                if full_width_icon_button(
+                    ui,
+                    third_w,
                     28.0,
                     Icon::Download,
-                    "Export BibTeX",
+                    "BibTeX",
                     pal.bg_subtle,
                     subtle_hover,
                     pal.text_secondary,
@@ -1447,7 +1480,7 @@ impl LibraryViewState {
                 }
                 if full_width_icon_button(
                     ui,
-                    side_w - half_w - exp_gap,
+                    (side_w - third_w * 2.0 - exp_gap * 2.0).max(48.0),
                     28.0,
                     Icon::Download,
                     "RIS",
@@ -1879,6 +1912,7 @@ impl LibraryViewState {
         filtered: &[&PaperSummary],
         all_papers: &[PaperSummary],
         collections: &[CollectionItem],
+        default_citation_style: &str,
         actions: &mut Vec<LibraryAction>,
     ) {
         let bar_bg = if dark {
@@ -2057,6 +2091,39 @@ impl LibraryViewState {
                                     });
                                 }
 
+                                if icons::icon_button_styled(
+                                    ui,
+                                    Icon::Copy,
+                                    "Copy Bib",
+                                    24.0,
+                                    11.0,
+                                    pal.bg_surface,
+                                    pal.text_primary,
+                                    Stroke::new(1.0, pal.border_strong),
+                                    false,
+                                )
+                                .on_hover_text(format!(
+                                    "Copy formatted bibliography ({}) for {count} selected paper(s)",
+                                    get_style_info(default_citation_style).name
+                                ))
+                                .clicked()
+                                {
+                                    let chosen: Vec<PaperSummary> = all_papers
+                                        .iter()
+                                        .filter(|p| {
+                                            !p.is_supplement
+                                                && self.selected_ids.contains(&p.paper_id)
+                                        })
+                                        .cloned()
+                                        .collect();
+                                    let (_, plain) =
+                                        format_bibliography_list(&chosen, default_citation_style);
+                                    if !plain.is_empty() {
+                                        copy_to_clipboard(&plain);
+                                        actions.push(LibraryAction::CopyText(plain));
+                                    }
+                                }
+
                                 // Delete with inline confirmation
                                 if self.bulk_confirm_delete {
                                     ui.label(
@@ -2128,6 +2195,7 @@ impl LibraryViewState {
         filtered: &[&PaperSummary],
         fts_map: Option<&HashMap<&str, (usize, &PaperSummary)>>,
         open_tab_set: &HashSet<&str>,
+        default_citation_style: &str,
         actions: &mut Vec<LibraryAction>,
     ) {
         let has_fts = fts_map.is_some();
@@ -3038,6 +3106,28 @@ impl LibraryViewState {
                             ui.close();
                         }
                         ui.separator();
+                        let style_short = get_style_info(default_citation_style).name;
+                        let cite_label = format!("Copy Reference ({style_short})");
+                        if icon_menu_item(ui, pal, Icon::Copy, &cite_label, None) {
+                            let (_, plain) = format_bibliography_entry(
+                                paper,
+                                default_citation_style,
+                                None,
+                                "",
+                            );
+                            copy_to_clipboard(&plain);
+                            actions.push(LibraryAction::CopyText(plain));
+                            ui.close();
+                        }
+                        if icon_menu_item(ui, pal, Icon::Copy, "Copy In-Text Citation", None) {
+                            let (_, plain) = format_intext_citation_list(
+                                std::slice::from_ref(paper),
+                                default_citation_style,
+                            );
+                            copy_to_clipboard(&plain);
+                            actions.push(LibraryAction::CopyText(plain));
+                            ui.close();
+                        }
                         if icon_menu_item(ui, pal, Icon::Copy, "Copy BibTeX", None) {
                             let bib = format_paper_bibtex(paper);
                             copy_to_clipboard(&bib);
@@ -6399,6 +6489,7 @@ mod tests {
                     watched_folder_enabled: false,
                     busy_label: None,
                     duplicate_group_count: 0,
+                    default_citation_style: "nature",
                 };
                 let _ = st.show(ui, &ctx_data);
                 if let Some(ps) = egui::containers::panel::PanelState::load(
@@ -6584,6 +6675,7 @@ mod tests {
                 watched_folder_enabled: false,
                 busy_label: None,
                 duplicate_group_count: 3,
+                default_citation_style: "nature",
             };
             let _ = st.show(ui, &ctx_data);
         });

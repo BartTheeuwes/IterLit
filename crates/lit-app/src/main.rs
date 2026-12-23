@@ -17,6 +17,7 @@ mod os_integration;
 mod panel_editor_modal;
 mod reader_view;
 mod theme;
+mod word_sidebar;
 
 use std::sync::Arc;
 

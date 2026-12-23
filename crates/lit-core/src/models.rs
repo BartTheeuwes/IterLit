@@ -357,6 +357,10 @@ fn default_one_f32() -> f32 {
     1.0
 }
 
+fn default_citation_style() -> String {
+    "nature".to_string()
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettingsData {
@@ -367,6 +371,10 @@ pub struct AppSettingsData {
     pub auto_rename_pdfs: bool,
     #[serde(default = "default_true")]
     pub auto_check_duplicates: bool,
+    #[serde(default = "default_true")]
+    pub auto_check_retractions: bool,
+    #[serde(default = "default_citation_style")]
+    pub default_citation_style: String,
     pub auto_backup_enabled: bool,
     pub sync_folder_enabled: bool,
     pub sync_folder_path: String,
@@ -393,6 +401,8 @@ impl Default for AppSettingsData {
             auto_download_on_add: true,
             auto_rename_pdfs: true,
             auto_check_duplicates: true,
+            auto_check_retractions: true,
+            default_citation_style: default_citation_style(),
             auto_backup_enabled: true,
             sync_folder_enabled: false,
             sync_folder_path: String::new(),
@@ -578,9 +588,25 @@ pub struct WordFormatRequest {
 pub struct WordStyleInfo {
     pub id: String,
     pub name: String,
-    pub category: String, // "numeric" | "author-year"
+    pub category: String, // "numeric" | "author-year" | "note" | "label"
     pub example_intext: String,
     pub example_bib: String,
+    /// Origin tier: "featured" | "builtin" | "installed"
+    pub source: String,
+    /// Canonical CSL style URI / identifier when known.
+    pub csl_id: String,
+}
+
+/// Entry from the official 10,800+ CSL style repository catalog (Zotero/CSL Styles Repo).
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct CslCatalogEntry {
+    pub id: String,
+    pub title: String,
+    pub category: String, // "numeric" | "author-year" | "note" | "label"
+    pub dependent: bool,
+    pub fields: Vec<String>,
+    pub installed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

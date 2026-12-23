@@ -140,6 +140,7 @@
     papersById: {},
     collections: [],
     searchQuery: "",
+    styleFilterQuery: "",
     collectionId: "",
     // Draft selection for inserting a new citation: array of { paper_id, prefix, suffix, locator, suppress_author }
     draftItems: [],
@@ -1605,6 +1606,7 @@
       const checked = activeSet.has(p.paper_id);
       const citedIdx = citedMap.get(p.paper_id);
       const isCited = citedIdx !== undefined;
+      const retractTip = p.retraction_note || "Flagged as retracted (Retraction Watch). Verify before citing.";
       const row = document.createElement("div");
       row.className = "paper-row" + (checked ? " selected" : "");
       row.innerHTML = `
@@ -1612,6 +1614,7 @@
         <div class="paper-body">
           <div class="paper-title">${escapeHtml(p.title)}</div>
           <div class="paper-meta">
+            ${p.is_retracted ? `<span class="retracted-tag" title="${escapeHtml(retractTip)}">RETRACTED</span>` : ""}
             ${isCited ? `<span class="cited-tag">Cited #${citedIdx}</span>` : ""}
             <span class="paper-meta-text">
               <span>${escapeHtml(p.short_authors)}</span>${p.year ? `<span> (${p.year})</span>` : ""}${p.journal ? ` · <span class="paper-journal">${escapeHtml(p.journal)}</span>` : ""}
@@ -1688,9 +1691,13 @@
     $("draft-label").textContent = `Selected (${count})`;
 
     const chipsEl = $("draft-chips");
-    chipsEl.innerHTML = state.draftItems
-      .map(
-        (it, idx) => `
+    const retractedSelected = state.draftItems
+      .map((it) => state.papersById[it.paper_id])
+      .filter((p) => p && p.is_retracted);
+    chipsEl.innerHTML =
+      state.draftItems
+        .map(
+          (it, idx) => `
         <span class="chip">
           ${idx > 0 ? `<button class="chip-move" data-idx="${idx}" data-dir="-1" title="Move left">‹</button>` : ""}
           <span>${escapeHtml(paperShortLabel(it.paper_id))}</span>
@@ -1698,8 +1705,14 @@
           <button class="chip-remove" data-idx="${idx}" title="Remove">×</button>
         </span>
       `
-      )
-      .join("");
+        )
+        .join("") +
+      (retractedSelected.length > 0
+        ? `<div class="retracted-warn-box"><strong>Retraction Warning:</strong> ${escapeHtml(
+            retractedSelected[0].retraction_note ||
+              "A selected paper is flagged as retracted. Verify before citing."
+          )}</div>`
+        : "");
 
     chipsEl.querySelectorAll(".chip-remove").forEach((b) => {
       b.addEventListener("click", () => {
@@ -1796,7 +1809,22 @@
 
   function renderStylesList() {
     const el = $("styles-list");
-    el.innerHTML = state.styles
+    const q = (state.styleFilterQuery || "").trim().toLowerCase();
+    const tokens = q ? q.split(/\s+/) : [];
+    const filtered = state.styles.filter((s) => {
+      if (!tokens.length) return true;
+      const hay = `${s.name || ""} ${s.id || ""} ${s.category || ""}`.toLowerCase();
+      return tokens.every((t) => hay.includes(t));
+    });
+    const shown = q ? filtered.slice(0, 60) : filtered.slice(0, 30);
+
+    if (!shown.length) {
+      el.innerHTML =
+        '<div class="empty-state compact">No matching built-in style — search the 10,000+ CSL repository below.</div>';
+      return;
+    }
+
+    el.innerHTML = shown
       .map((s) => {
         const active = s.id === state.docMeta.style_id;
         return `
@@ -1829,6 +1857,74 @@
     });
   }
 
+  async function searchOnlineCslCatalog() {
+    const inp = $("catalog-search-input");
+    const box = $("catalog-results");
+    if (!inp || !box) return;
+    if (state.demoMode) {
+      showToast("Connect IterLit Desktop to install additional CSL styles");
+      return;
+    }
+    const q = inp.value.trim();
+    if (!q) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    box.innerHTML = '<div class="empty-state compact">Searching 10,000+ CSL styles…</div>';
+    try {
+      const data = await apiGet(`/api/word/styles/catalog?q=${encodeURIComponent(q)}&limit=25`);
+      const entries = data.entries || [];
+      if (!entries.length) {
+        box.innerHTML = '<div class="empty-state compact">No journal styles found for that query.</div>';
+        return;
+      }
+      box.innerHTML = entries
+        .map(
+          (e) => `
+          <div class="catalog-row">
+            <div class="catalog-row-info">
+              <div class="catalog-row-title" title="${escapeHtml(e.title)}">${escapeHtml(e.title)}</div>
+              <div class="catalog-row-sub">${escapeHtml(e.category)}${e.dependent ? " · journal alias" : ""}</div>
+            </div>
+            <button class="btn-secondary btn-sm catalog-install-btn" data-id="${escapeHtml(e.id)}">
+              ${e.installed ? "Apply" : "Install"}
+            </button>
+          </div>
+        `
+        )
+        .join("");
+
+      box.querySelectorAll(".catalog-install-btn").forEach((btn) => {
+        btn.addEventListener("click", async () => {
+          const sid = btn.dataset.id;
+          if (!sid) return;
+          btn.disabled = true;
+          btn.textContent = "Installing…";
+          try {
+            const res = await apiPost("/api/word/styles/install", { style_id: sid });
+            if (Array.isArray(res.styles)) {
+              state.styles = res.styles;
+            }
+            const installedId = res.style?.id || sid;
+            state.docMeta.style_id = installedId;
+            renderStylesList();
+            updateFooterStyleName();
+            await syncAndFormatDocument();
+            showToast(`Installed & applied ${res.style?.name || installedId}`, "success");
+            btn.textContent = "Applied ✓";
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = "Install";
+            showToast("Install failed: " + err.message, "error");
+          }
+        });
+      });
+    } catch (err) {
+      box.innerHTML = `<div class="empty-state compact">Search failed: ${escapeHtml(err.message)}</div>`;
+    }
+  }
+
   function renderDocCitedList() {
     const bibEntries = state.lastFormatted?.bibliography?.entries || [];
     $("doc-count-pill").textContent = String(bibEntries.length);
@@ -1856,7 +1952,7 @@
         return `
           <div class="doc-cited-row">
             <div class="doc-cited-top">
-              <span class="doc-cited-num">#${entry.index} · ${escapeHtml(p ? p.short_authors : entry.paper_id)}${p && p.year ? ` (${p.year})` : ""}</span>
+              <span class="doc-cited-num">#${entry.index} · ${escapeHtml(p ? p.short_authors : entry.paper_id)}${p && p.year ? ` (${p.year})` : ""} ${p && p.is_retracted ? `<span class="retracted-tag" title="${escapeHtml(p.retraction_note || "Retracted publication")}">RETRACTED</span>` : ""}</span>
               <div class="doc-cited-actions">
                 <button class="link-btn open-lr-btn" data-pid="${escapeHtml(entry.paper_id)}" title="Open in IterLit">Open ↗</button>
                 ${cid ? `<button class="link-btn jump-btn" data-cid="${escapeHtml(cid)}">Locate</button>` : ""}
@@ -2013,6 +2109,26 @@
     });
 
     $("btn-insert-bib").addEventListener("click", insertOrUpdateBibliography);
+    const styleSearchEl = $("style-search-input");
+    if (styleSearchEl) {
+      styleSearchEl.addEventListener("input", () => {
+        state.styleFilterQuery = styleSearchEl.value;
+        renderStylesList();
+      });
+    }
+    const catBtn = $("btn-search-catalog");
+    if (catBtn) {
+      catBtn.addEventListener("click", () => void searchOnlineCslCatalog());
+    }
+    const catInp = $("catalog-search-input");
+    if (catInp) {
+      catInp.addEventListener("keydown", (ev) => {
+        if (ev.key === "Enter") {
+          ev.preventDefault();
+          void searchOnlineCslCatalog();
+        }
+      });
+    }
     $("btn-reformat-all").addEventListener("click", async () => {
       try {
         await syncAndFormatDocument();
@@ -2127,8 +2243,8 @@
       <div class="fre-card">
         <h3 class="fre-title">Welcome to IterLit Cite</h3>
         <p class="fre-desc">
-          Insert citations and auto-formatted bibliographies across <strong>11 journal styles</strong>
-          (Nature, Cell, Science, PNAS, Development, eLife, PLOS, APA 7, and more).
+          Insert citations and auto-formatted bibliographies across <strong>80+ built-in CSL styles</strong>
+          (Nature, Cell, Science, PNAS, Development, eLife, PLOS, APA 7, Chicago, ACS, Lancet, and 10,000+ installable journal styles).
         </p>
         <p class="fre-desc">
           <strong>IterLit Desktop</strong> was not detected on this computer. Launch IterLit to

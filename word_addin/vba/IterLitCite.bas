@@ -31,6 +31,18 @@ Private gBusy As Boolean
 
 ' ==================== Ribbon Callbacks (ByVal control As Object) ====================
 
+Public Sub IterLit_ToggleSidebar(ByVal control As Object)
+    Dim reqBody As String
+    reqBody = BuildDocPayload("sidebar", False)
+    Dim resp As String
+    resp = HttpPostAscii(BRIDGE_URL & "/api/word/vba/sidebar", reqBody)
+    If Len(resp) = 0 Then
+        MsgBox "Could not connect to the IterLit desktop app (127.0.0.1:8000)." & vbCrLf & vbCrLf & _
+               "Please open IterLit and click IterLit Sidebar again.", _
+               vbInformation, "IterLit"
+    End If
+End Sub
+
 Public Sub IterLit_AddEditCitation(ByVal control As Object)
     RunIterLitAction "cite"
 End Sub
@@ -57,6 +69,112 @@ Public Sub IterLit_OpenApp(ByVal control As Object)
     End If
 End Sub
 
+' Called directly by the docked IterLit Cite sidebar to execute an insert, edit,
+' style change, bibliography update, refresh, or live cursor sync in the active document.
+Public Sub IterLit_ApplyPending()
+    If gBusy Then Exit Sub
+    If Documents.Count = 0 Then Exit Sub
+
+    Dim doc As Document
+    Set doc = ActiveDocument
+    Dim reqBody As String
+    reqBody = BuildDocPayload("execute", False)
+
+    gBusy = True
+    On Error GoTo PendingErr
+
+    Dim resp As String
+    resp = HttpPostAscii(BRIDGE_URL & "/api/word/vba/execute-op", reqBody)
+    If Len(resp) = 0 Then
+        gBusy = False
+        Exit Sub
+    End If
+
+    Dim statusVal As String
+    statusVal = GetHeaderValue(resp, "STATUS")
+    If statusVal = "OK" Then
+        ApplyVbaResponse doc, resp
+        MaybeRenumberAfterInsert doc, resp
+        Dim okMsg As String
+        okMsg = UnescapeText(GetHeaderValue(resp, "MSG"))
+        If Len(okMsg) > 0 Then
+            Application.StatusBar = "IterLit: " & okMsg
+        End If
+    End If
+
+    gBusy = False
+    Exit Sub
+
+PendingErr:
+    gBusy = False
+End Sub
+
+Private Function BuildDocPayload(ByVal actionName As String, ByRef outInBib As Boolean) As String
+    outInBib = False
+    Dim docName As String
+    Dim activeCluster As String
+    Dim orderCsv As String
+    Dim hasBib As Boolean
+    Dim metaB64 As String
+    Dim metaJson As String
+
+    docName = ""
+    activeCluster = ""
+    orderCsv = ""
+    hasBib = False
+    metaB64 = ""
+    metaJson = ""
+
+    If Documents.Count > 0 Then
+        Dim doc As Document
+        Set doc = ActiveDocument
+        On Error Resume Next
+        docName = CStr(doc.Name)
+        On Error GoTo 0
+        activeCluster = DetectActiveCluster(outInBib)
+        CollectDocumentOrder doc, orderCsv, hasBib
+        ReadDocMeta doc, metaB64, metaJson
+    End If
+
+    Dim reqBody As String
+    reqBody = "ACTION=" & actionName & vbLf & _
+              "DOC_NAME=" & EscapeField(docName) & vbLf & _
+              "ACTIVE_CLUSTER=" & activeCluster & vbLf & _
+              "ORDER=" & orderCsv & vbLf & _
+              "HAS_BIB=" & IIf(hasBib, "1", "0") & vbLf
+    If Len(metaB64) > 0 Then
+        reqBody = reqBody & "META_B64=" & metaB64 & vbLf
+    ElseIf Len(metaJson) > 0 Then
+        reqBody = reqBody & "META_JSON=" & EscapeField(metaJson) & vbLf
+    End If
+    BuildDocPayload = reqBody
+End Function
+
+Private Sub MaybeRenumberAfterInsert(ByVal doc As Document, ByVal resp As String)
+    If GetHeaderValue(resp, "RENUMBER") <> "1" Then Exit Sub
+    Dim newOrder As String
+    Dim newHasBib As Boolean
+    CollectDocumentOrder doc, newOrder, newHasBib
+    Dim newMetaB64 As String
+    newMetaB64 = GetHeaderValue(resp, "META_B64")
+    Dim docName As String
+    On Error Resume Next
+    docName = CStr(doc.Name)
+    On Error GoTo 0
+    Dim refBody As String
+    refBody = "ACTION=refresh" & vbLf & _
+              "DOC_NAME=" & EscapeField(docName) & vbLf & _
+              "ACTIVE_CLUSTER=" & vbLf & _
+              "ORDER=" & newOrder & vbLf & _
+              "HAS_BIB=" & IIf(newHasBib, "1", "0") & vbLf & _
+              "META_B64=" & newMetaB64 & vbLf
+    Dim refResp As String
+    refResp = HttpPostAscii(BRIDGE_URL & "/api/word/vba/start", refBody)
+    If GetHeaderValue(refResp, "STATUS") = "OK" Then
+        ApplyVbaResponse doc, refResp
+    End If
+End Sub
+
 ' ==================== Main Action Orchestrator ====================
 
 Private Sub RunIterLitAction(ByVal actionName As String)
@@ -74,35 +192,15 @@ Private Sub RunIterLitAction(ByVal actionName As String)
     Dim doc As Document
     Set doc = ActiveDocument
 
-    ' Detect if cursor is currently inside an existing IterLit citation or bibliography control
-    Dim activeCluster As String
     Dim inBib As Boolean
-    activeCluster = DetectActiveCluster(inBib)
+    Dim reqBody As String
+    reqBody = BuildDocPayload(actionName, inBib)
 
     If actionName = "cite" And inBib Then
         MsgBox "Your cursor is inside the IterLit Bibliography block." & vbCrLf & _
                "Click somewhere in the manuscript text to insert a citation.", _
                vbInformation, "IterLit"
         Exit Sub
-    End If
-
-    Dim orderCsv As String
-    Dim hasBib As Boolean
-    CollectDocumentOrder doc, orderCsv, hasBib
-
-    Dim metaB64 As String
-    Dim metaJson As String
-    ReadDocMeta doc, metaB64, metaJson
-
-    Dim reqBody As String
-    reqBody = "ACTION=" & actionName & vbLf & _
-              "ACTIVE_CLUSTER=" & activeCluster & vbLf & _
-              "ORDER=" & orderCsv & vbLf & _
-              "HAS_BIB=" & IIf(hasBib, "1", "0") & vbLf
-    If Len(metaB64) > 0 Then
-        reqBody = reqBody & "META_B64=" & metaB64 & vbLf
-    ElseIf Len(metaJson) > 0 Then
-        reqBody = reqBody & "META_JSON=" & EscapeField(metaJson) & vbLf
     End If
 
     gBusy = True
@@ -168,24 +266,7 @@ Private Sub RunIterLitAction(ByVal actionName As String)
 
     ' If a new citation was inserted into a document that already had citations,
     ' run one instant silent refresh so numeric styles re-number in exact document order.
-    If GetHeaderValue(resp, "RENUMBER") = "1" Then
-        Dim newOrder As String
-        Dim newHasBib As Boolean
-        CollectDocumentOrder doc, newOrder, newHasBib
-        Dim newMetaB64 As String
-        newMetaB64 = GetHeaderValue(resp, "META_B64")
-        Dim refBody As String
-        refBody = "ACTION=refresh" & vbLf & _
-                  "ACTIVE_CLUSTER=" & vbLf & _
-                  "ORDER=" & newOrder & vbLf & _
-                  "HAS_BIB=" & IIf(newHasBib, "1", "0") & vbLf & _
-                  "META_B64=" & newMetaB64 & vbLf
-        Dim refResp As String
-        refResp = HttpPostAscii(BRIDGE_URL & "/api/word/vba/start", refBody)
-        If GetHeaderValue(refResp, "STATUS") = "OK" Then
-            ApplyVbaResponse doc, refResp
-        End If
-    End If
+    MaybeRenumberAfterInsert doc, resp
 
     Dim okMsg As String
     okMsg = UnescapeText(GetHeaderValue(resp, "MSG"))

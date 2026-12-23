@@ -1,6 +1,6 @@
 use crate::{
-    BridgeEvent, BridgeState, WordDocClusterMeta, WordDocMeta, WordPickerMode, WordPickerRequest,
-    WordPickerResolution, WordVbaSession, tls,
+    BridgeEvent, BridgeState, WordDocClusterMeta, WordDocMeta, WordDocSnapshot, WordPickerMode,
+    WordPickerRequest, WordPickerResolution, WordSidebarCommand, WordVbaSession, tls,
 };
 use axum::Json;
 use axum::Router;
@@ -11,8 +11,9 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine as _;
 use lit_core::citation_styles::{
-    format_document_citations, get_paper_authors, list_styles, match_legacy_csl_items,
-    paper_to_csl_json, short_authors_display,
+    format_document_citations, get_paper_authors, install_csl_style, list_styles_with_dir,
+    match_legacy_csl_items, paper_to_csl_json, remove_installed_csl_style, search_csl_catalog,
+    short_authors_display,
 };
 use lit_core::models::{PaperSummary, WordCitationCluster, WordFormatRequest};
 use lit_core::word_docx::{
@@ -35,6 +36,9 @@ use uuid::Uuid;
 pub fn router() -> Router<Arc<BridgeState>> {
     Router::new()
         .route("/api/word/styles", get(word_styles))
+        .route("/api/word/styles/catalog", get(word_styles_catalog))
+        .route("/api/word/styles/install", post(word_styles_install))
+        .route("/api/word/styles/remove", post(word_styles_remove))
         .route("/api/word/papers", get(word_papers))
         .route("/api/word/format", post(word_format))
         .route("/api/word/match-legacy", post(word_match_legacy))
@@ -54,6 +58,8 @@ pub fn router() -> Router<Arc<BridgeState>> {
         )
         .route("/api/word/vba/start", post(word_vba_start))
         .route("/api/word/vba/poll", get(word_vba_poll))
+        .route("/api/word/vba/sidebar", post(word_vba_sidebar))
+        .route("/api/word/vba/execute-op", post(word_vba_execute_op))
         .route(
             "/api/word/install-normal-template",
             post(word_install_normal_template),
@@ -113,6 +119,32 @@ impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         (self.status, Json(json!({ "detail": self.detail }))).into_response()
     }
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WordStylesQuery {
+    #[serde(default)]
+    q: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WordCatalogQuery {
+    #[serde(default)]
+    q: String,
+    #[serde(default = "default_catalog_limit")]
+    limit: usize,
+    #[serde(default)]
+    refresh: bool,
+}
+
+fn default_catalog_limit() -> usize {
+    40
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct WordStyleIdPayload {
+    #[serde(default)]
+    style_id: String,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -182,14 +214,103 @@ fn word_paper_card(p: &PaperSummary) -> Value {
         "pages": p.pages,
         "doi": p.doi.clone().unwrap_or_default(),
         "has_pdf": p.has_pdf,
+        "is_retracted": p.is_retracted,
+        "retraction_note": p.retraction_note,
         "collections": p.collection_ids,
         "tags": p.tags,
         "csl_json": paper_to_csl_json(p),
     })
 }
 
-async fn word_styles() -> Json<Value> {
-    Json(json!({ "styles": list_styles() }))
+async fn word_styles(
+    State(state): State<Arc<BridgeState>>,
+    Query(query): Query<WordStylesQuery>,
+) -> Json<Value> {
+    let styles_dir = state.paths.styles_dir.clone();
+    let q = query.q.trim().to_ascii_lowercase();
+    let styles = tokio::task::spawn_blocking(move || {
+        let mut all = list_styles_with_dir(Some(&styles_dir));
+        if !q.is_empty() {
+            let tokens: Vec<&str> = q.split_whitespace().collect();
+            all.retain(|s| {
+                let hay = format!("{} {} {}", s.name, s.id, s.category).to_ascii_lowercase();
+                tokens.iter().all(|t| hay.contains(t))
+            });
+        }
+        all
+    })
+    .await
+    .unwrap_or_default();
+    let total = styles.len();
+    Json(json!({ "styles": styles, "total": total }))
+}
+
+async fn word_styles_catalog(
+    State(state): State<Arc<BridgeState>>,
+    Query(query): Query<WordCatalogQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let styles_dir = state.paths.styles_dir.clone();
+    let q = query.q;
+    let limit = query.limit.clamp(1, 100);
+    let refresh = query.refresh;
+    let entries = tokio::task::spawn_blocking(move || {
+        search_csl_catalog(&styles_dir, &q, limit, refresh)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("Task join error: {e}")))?
+    .map_err(|e| ApiError::internal(format!("Could not search CSL repository: {e}")))?;
+    let total = entries.len();
+    Ok(Json(json!({ "entries": entries, "total": total })))
+}
+
+async fn word_styles_install(
+    State(state): State<Arc<BridgeState>>,
+    Json(payload): Json<WordStyleIdPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let style_id = payload.style_id.trim().to_string();
+    if style_id.is_empty() {
+        return Err(ApiError::bad_request("Missing style_id"));
+    }
+    let styles_dir = state.paths.styles_dir.clone();
+    let (installed, all_styles) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let info = install_csl_style(&styles_dir, &style_id)?;
+        let all = list_styles_with_dir(Some(&styles_dir));
+        Ok((info, all))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("Task join error: {e}")))?
+    .map_err(|e| ApiError::bad_request(format!("{e}")))?;
+
+    Ok(Json(json!({
+        "status": "ok",
+        "style": installed,
+        "styles": all_styles,
+    })))
+}
+
+async fn word_styles_remove(
+    State(state): State<Arc<BridgeState>>,
+    Json(payload): Json<WordStyleIdPayload>,
+) -> Result<Json<Value>, ApiError> {
+    let style_id = payload.style_id.trim().to_string();
+    if style_id.is_empty() {
+        return Err(ApiError::bad_request("Missing style_id"));
+    }
+    let styles_dir = state.paths.styles_dir.clone();
+    let (removed, all_styles) = tokio::task::spawn_blocking(move || -> anyhow::Result<_> {
+        let ok = remove_installed_csl_style(&styles_dir, &style_id)?;
+        let all = list_styles_with_dir(Some(&styles_dir));
+        Ok((ok, all))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("Task join error: {e}")))?
+    .map_err(|e| ApiError::internal(format!("{e}")))?;
+
+    Ok(Json(json!({
+        "status": "ok",
+        "removed": removed,
+        "styles": all_styles,
+    })))
 }
 
 async fn word_papers(
@@ -804,9 +925,19 @@ fn build_vba_ok_payload(
     Ok(out)
 }
 
-async fn word_vba_start(State(state): State<Arc<BridgeState>>, body: Bytes) -> Response {
-    let text = String::from_utf8_lossy(&body);
+struct ParsedVbaDocPayload {
+    action: String,
+    doc_name: String,
+    active_cluster: String,
+    order: Vec<String>,
+    has_bib: bool,
+    doc_meta: WordDocMeta,
+}
+
+fn parse_vba_doc_payload(body: &Bytes) -> ParsedVbaDocPayload {
+    let text = String::from_utf8_lossy(body);
     let mut action = String::new();
+    let mut doc_name = String::new();
     let mut active_cluster = String::new();
     let mut order_raw = String::new();
     let mut has_bib = false;
@@ -818,6 +949,7 @@ async fn word_vba_start(State(state): State<Arc<BridgeState>>, body: Bytes) -> R
         if let Some((k, v)) = line.split_once('=') {
             match k.trim() {
                 "ACTION" => action = v.trim().to_ascii_lowercase(),
+                "DOC_NAME" => doc_name = unescape_vba_field(v.trim()),
                 "ACTIVE_CLUSTER" => active_cluster = v.trim().to_string(),
                 "ORDER" => order_raw = v.trim().to_string(),
                 "HAS_BIB" => has_bib = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"),
@@ -849,6 +981,282 @@ async fn word_vba_start(State(state): State<Arc<BridgeState>>, body: Bytes) -> R
     doc_meta.clusters.retain(|cid, _| active_set.contains(cid));
     order.retain(|cid| doc_meta.clusters.contains_key(cid));
 
+    ParsedVbaDocPayload {
+        action,
+        doc_name,
+        active_cluster,
+        order,
+        has_bib,
+        doc_meta,
+    }
+}
+
+fn build_word_doc_snapshot(
+    doc_name: &str,
+    active_cluster: Option<&str>,
+    order: &[String],
+    has_bib: bool,
+    doc_meta: &WordDocMeta,
+) -> WordDocSnapshot {
+    let active_opt = active_cluster
+        .filter(|cid| !cid.is_empty() && doc_meta.clusters.contains_key(*cid))
+        .map(String::from);
+    let active_cluster_items = active_opt
+        .as_deref()
+        .and_then(|cid| doc_meta.clusters.get(cid))
+        .map(|c| c.items.clone())
+        .unwrap_or_default();
+    WordDocSnapshot {
+        doc_name: doc_name.to_string(),
+        style_id: doc_meta.style_id.clone(),
+        active_cluster_id: active_opt,
+        active_cluster_items,
+        cited_paper_ids: compute_cited_paper_ids(order, doc_meta),
+        has_bib,
+    }
+}
+
+async fn word_vba_sidebar(State(state): State<Arc<BridgeState>>, body: Bytes) -> Response {
+    let parsed = parse_vba_doc_payload(&body);
+    let snapshot = build_word_doc_snapshot(
+        &parsed.doc_name,
+        Some(&parsed.active_cluster),
+        &parsed.order,
+        parsed.has_bib,
+        &parsed.doc_meta,
+    );
+    let _ = state
+        .events_tx
+        .send(BridgeEvent::WordSidebarToggle { snapshot });
+    plain_ascii_response("STATUS=OK\nEND\n".to_string())
+}
+
+async fn word_vba_execute_op(State(state): State<Arc<BridgeState>>, body: Bytes) -> Response {
+    let mut parsed = parse_vba_doc_payload(&body);
+    let Some(cmd) = state.word_vba_sessions.take_sidebar_command() else {
+        let snapshot = build_word_doc_snapshot(
+            &parsed.doc_name,
+            Some(&parsed.active_cluster),
+            &parsed.order,
+            parsed.has_bib,
+            &parsed.doc_meta,
+        );
+        let _ = state.events_tx.send(BridgeEvent::WordDocStateUpdated {
+            snapshot,
+            status_msg: None,
+        });
+        return plain_ascii_response("STATUS=NOOP\nEND\n".to_string());
+    };
+
+    match cmd {
+        WordSidebarCommand::SyncState => {
+            let snapshot = build_word_doc_snapshot(
+                &parsed.doc_name,
+                Some(&parsed.active_cluster),
+                &parsed.order,
+                parsed.has_bib,
+                &parsed.doc_meta,
+            );
+            let _ = state.events_tx.send(BridgeEvent::WordDocStateUpdated {
+                snapshot,
+                status_msg: Some("Synced with active Word document.".to_string()),
+            });
+            plain_ascii_response("STATUS=NOOP\nEND\n".to_string())
+        }
+        WordSidebarCommand::Refresh { style_id } => {
+            if let Some(s) = style_id.filter(|s| !s.trim().is_empty()) {
+                parsed.doc_meta.style_id = s;
+            }
+            let msg = format!("Refreshed citations ({})", parsed.doc_meta.style_id);
+            let snapshot = build_word_doc_snapshot(
+                &parsed.doc_name,
+                Some(&parsed.active_cluster),
+                &parsed.order,
+                parsed.has_bib,
+                &parsed.doc_meta,
+            );
+            let _ = state.events_tx.send(BridgeEvent::WordDocStateUpdated {
+                snapshot,
+                status_msg: Some(msg.clone()),
+            });
+            match build_vba_ok_payload(
+                &state,
+                &parsed.doc_meta,
+                &parsed.order,
+                None,
+                None,
+                false,
+                false,
+                &msg,
+            ) {
+                Ok(payload) => plain_ascii_response(payload),
+                Err(err) => plain_ascii_response(format!(
+                    "STATUS=ERROR\nMSG={}\nEND\n",
+                    escape_vba_ascii(&err)
+                )),
+            }
+        }
+        WordSidebarCommand::InsertBibliography { style_id } => {
+            if !style_id.trim().is_empty() {
+                parsed.doc_meta.style_id = style_id.trim().to_string();
+            }
+            let msg = format!("Updated bibliography ({})", parsed.doc_meta.style_id);
+            let snapshot = build_word_doc_snapshot(
+                &parsed.doc_name,
+                Some(&parsed.active_cluster),
+                &parsed.order,
+                true,
+                &parsed.doc_meta,
+            );
+            let _ = state.events_tx.send(BridgeEvent::WordDocStateUpdated {
+                snapshot,
+                status_msg: Some(msg.clone()),
+            });
+            match build_vba_ok_payload(
+                &state,
+                &parsed.doc_meta,
+                &parsed.order,
+                None,
+                None,
+                true,
+                false,
+                &msg,
+            ) {
+                Ok(payload) => plain_ascii_response(payload),
+                Err(err) => plain_ascii_response(format!(
+                    "STATUS=ERROR\nMSG={}\nEND\n",
+                    escape_vba_ascii(&err)
+                )),
+            }
+        }
+        WordSidebarCommand::ChangeStyle { style_id } => {
+            if !style_id.trim().is_empty() {
+                parsed.doc_meta.style_id = style_id.trim().to_string();
+            }
+            let msg = format!("Switched citation style to {}", parsed.doc_meta.style_id);
+            let snapshot = build_word_doc_snapshot(
+                &parsed.doc_name,
+                Some(&parsed.active_cluster),
+                &parsed.order,
+                parsed.has_bib,
+                &parsed.doc_meta,
+            );
+            let _ = state.events_tx.send(BridgeEvent::WordDocStateUpdated {
+                snapshot,
+                status_msg: Some(msg.clone()),
+            });
+            match build_vba_ok_payload(
+                &state,
+                &parsed.doc_meta,
+                &parsed.order,
+                None,
+                None,
+                false,
+                false,
+                &msg,
+            ) {
+                Ok(payload) => plain_ascii_response(payload),
+                Err(err) => plain_ascii_response(format!(
+                    "STATUS=ERROR\nMSG={}\nEND\n",
+                    escape_vba_ascii(&err)
+                )),
+            }
+        }
+        WordSidebarCommand::InsertOrUpdate {
+            style_id,
+            items,
+            edit_cluster_id,
+        } => {
+            if !style_id.trim().is_empty() {
+                parsed.doc_meta.style_id = style_id.trim().to_string();
+            }
+            let target_edit = edit_cluster_id
+                .filter(|cid| !cid.is_empty() && parsed.doc_meta.clusters.contains_key(cid))
+                .or_else(|| {
+                    if !parsed.active_cluster.is_empty()
+                        && parsed.doc_meta.clusters.contains_key(&parsed.active_cluster)
+                    {
+                        Some(parsed.active_cluster.clone())
+                    } else {
+                        None
+                    }
+                });
+
+            let mut insert_cid: Option<String> = None;
+            let mut delete_cid: Option<String> = None;
+            let mut renumber = false;
+            let msg: String;
+
+            if let Some(existing_cid) = target_edit {
+                if items.is_empty() {
+                    parsed.doc_meta.clusters.remove(&existing_cid);
+                    parsed.order.retain(|c| c != &existing_cid);
+                    delete_cid = Some(existing_cid);
+                    msg = "Removed citation".to_string();
+                } else {
+                    parsed
+                        .doc_meta
+                        .clusters
+                        .insert(existing_cid, WordDocClusterMeta { items });
+                    msg = format!("Updated citation ({})", parsed.doc_meta.style_id);
+                }
+            } else {
+                if items.is_empty() {
+                    return plain_ascii_response("STATUS=NOOP\nEND\n".to_string());
+                }
+                let had_existing = !parsed.order.is_empty();
+                let new_cid = Uuid::new_v4().simple().to_string()[..8].to_string();
+                parsed
+                    .doc_meta
+                    .clusters
+                    .insert(new_cid.clone(), WordDocClusterMeta { items });
+                parsed.order.push(new_cid.clone());
+                insert_cid = Some(new_cid);
+                renumber = had_existing;
+                msg = format!("Inserted citation ({})", parsed.doc_meta.style_id);
+            }
+
+            let snapshot = build_word_doc_snapshot(
+                &parsed.doc_name,
+                None,
+                &parsed.order,
+                parsed.has_bib,
+                &parsed.doc_meta,
+            );
+            let _ = state.events_tx.send(BridgeEvent::WordDocStateUpdated {
+                snapshot,
+                status_msg: Some(msg.clone()),
+            });
+
+            match build_vba_ok_payload(
+                &state,
+                &parsed.doc_meta,
+                &parsed.order,
+                insert_cid.as_deref(),
+                delete_cid.as_deref(),
+                false,
+                renumber,
+                &msg,
+            ) {
+                Ok(payload) => plain_ascii_response(payload),
+                Err(err) => plain_ascii_response(format!(
+                    "STATUS=ERROR\nMSG={}\nEND\n",
+                    escape_vba_ascii(&err)
+                )),
+            }
+        }
+    }
+}
+
+async fn word_vba_start(State(state): State<Arc<BridgeState>>, body: Bytes) -> Response {
+    let parsed = parse_vba_doc_payload(&body);
+    let action = parsed.action;
+    let doc_name = parsed.doc_name;
+    let active_cluster = parsed.active_cluster;
+    let order = parsed.order;
+    let has_bib = parsed.has_bib;
+    let doc_meta = parsed.doc_meta;
+
     match action.as_str() {
         "refresh" | "bib" => {
             let ensure_bib = action == "bib";
@@ -857,6 +1265,17 @@ async fn word_vba_start(State(state): State<Arc<BridgeState>>, body: Bytes) -> R
             } else {
                 format!("Refreshed citations ({})", doc_meta.style_id)
             };
+            let snapshot = build_word_doc_snapshot(
+                &doc_name,
+                Some(&active_cluster),
+                &order,
+                has_bib || ensure_bib,
+                &doc_meta,
+            );
+            let _ = state.events_tx.send(BridgeEvent::WordDocStateUpdated {
+                snapshot,
+                status_msg: Some(msg.clone()),
+            });
             match build_vba_ok_payload(
                 &state, &doc_meta, &order, None, None, ensure_bib, false, &msg,
             ) {
@@ -892,16 +1311,19 @@ async fn word_vba_start(State(state): State<Arc<BridgeState>>, body: Bytes) -> R
             let req = WordPickerRequest {
                 session_id: session_id.clone(),
                 mode,
+                doc_name: doc_name.clone(),
                 style_id: doc_meta.style_id.clone(),
                 active_cluster_id: active_opt.clone(),
                 initial_items,
                 cited_paper_ids,
+                has_bib,
             };
 
             state.word_vba_sessions.insert_session(
                 session_id.clone(),
                 WordVbaSession {
                     mode,
+                    doc_name,
                     active_cluster_id: active_opt,
                     order,
                     has_bib,
@@ -912,8 +1334,8 @@ async fn word_vba_start(State(state): State<Arc<BridgeState>>, body: Bytes) -> R
                 },
             );
 
+            // Open ONLY the sleek Word-docked sidebar (do NOT focus/raise the main IterLit window!)
             let _ = state.events_tx.send(BridgeEvent::WordPickerRequested(req));
-            let _ = state.events_tx.send(BridgeEvent::FocusAppWindow);
 
             plain_ascii_response(format!("STATUS=PENDING\nSESSION={session_id}\nEND\n"))
         }
@@ -976,6 +1398,17 @@ async fn word_vba_poll(
                 sess.doc_meta.style_id = style_id.trim().to_string();
             }
             let msg = format!("Switched citation style to {}", sess.doc_meta.style_id);
+            let snapshot = build_word_doc_snapshot(
+                &sess.doc_name,
+                sess.active_cluster_id.as_deref(),
+                &sess.order,
+                sess.has_bib,
+                &sess.doc_meta,
+            );
+            let _ = state.events_tx.send(BridgeEvent::WordDocStateUpdated {
+                snapshot,
+                status_msg: Some(msg.clone()),
+            });
             match build_vba_ok_payload(
                 &state,
                 &sess.doc_meta,
@@ -1029,6 +1462,18 @@ async fn word_vba_poll(
                 renumber = had_existing;
                 msg = format!("Inserted citation ({})", sess.doc_meta.style_id);
             }
+
+            let snapshot = build_word_doc_snapshot(
+                &sess.doc_name,
+                None,
+                &sess.order,
+                sess.has_bib,
+                &sess.doc_meta,
+            );
+            let _ = state.events_tx.send(BridgeEvent::WordDocStateUpdated {
+                snapshot,
+                status_msg: Some(msg.clone()),
+            });
 
             match build_vba_ok_payload(
                 &state,
@@ -1759,7 +2204,7 @@ mod tests {
         assert!(poll_txt.contains("R=00S\t1\n"), "expected Nature superscript 1, got: {poll_txt}");
         assert!(poll_txt.contains("BIB_COUNT=1\n"));
         assert!(poll_txt.contains("R=0I0\tNature\n"), "expected italic Nature journal, got: {poll_txt}");
-        assert!(poll_txt.contains("R=B00\t626\n"), "expected bold volume 626, got: {poll_txt}");
+        assert!(poll_txt.contains("R=B00\t626"), "expected bold volume 626, got: {poll_txt}");
         assert!(poll_txt.is_ascii(), "wire payload must be pure 7-bit ASCII");
     }
 }

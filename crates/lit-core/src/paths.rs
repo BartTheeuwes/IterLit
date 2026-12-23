@@ -11,6 +11,7 @@ pub struct RuntimePaths {
     pub data_dir: PathBuf,
     pub pdfs_dir: PathBuf,
     pub models_dir: PathBuf,
+    pub styles_dir: PathBuf,
     pub bin_dir: PathBuf,
     pub certs_dir: PathBuf,
     pub word_addin_dir: PathBuf,
@@ -88,6 +89,7 @@ impl RuntimePaths {
         let data_dir = root_dir.join("data");
         let pdfs_dir = root_dir.join("pdfs");
         let models_dir = data_dir.join("models");
+        let styles_dir = data_dir.join("styles");
         let bin_dir = root_dir.join("bin");
         let certs_dir = data_dir.join("certs");
         let word_addin_dir = root_dir.join("word_addin");
@@ -99,6 +101,7 @@ impl RuntimePaths {
             data_dir,
             pdfs_dir,
             models_dir,
+            styles_dir,
             bin_dir,
             certs_dir,
             word_addin_dir,
@@ -140,6 +143,8 @@ impl RuntimePaths {
                 }
             },
         );
+        let styles_dir = env_nonempty("ITERLIT_STYLES_DIR", "LITREADER_STYLES_DIR")
+            .unwrap_or_else(|| data_dir.join("styles"));
         let bin_dir = root_dir.join("bin");
         let certs_dir = data_dir.join("certs");
         let word_addin_dir = env_nonempty("ITERLIT_WORD_ADDIN_DIR", "LITREADER_WORD_ADDIN_DIR")
@@ -153,6 +158,7 @@ impl RuntimePaths {
             data_dir,
             pdfs_dir,
             models_dir,
+            styles_dir,
             bin_dir,
             certs_dir,
             word_addin_dir,
@@ -189,13 +195,14 @@ impl RuntimePaths {
         env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
     }
 
-    /// Ensure writable runtime directories (`data`, `pdfs`, `models`, `certs`) exist.
+    /// Ensure writable runtime directories (`data`, `pdfs`, `models`, `styles`, `certs`) exist.
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(&self.data_dir)?;
         fs::create_dir_all(&self.pdfs_dir)?;
         if !self.models_dir.is_dir() {
             fs::create_dir_all(&self.models_dir)?;
         }
+        fs::create_dir_all(&self.styles_dir)?;
         fs::create_dir_all(&self.certs_dir)?;
         Ok(())
     }

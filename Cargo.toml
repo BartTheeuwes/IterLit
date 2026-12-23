@@ -45,6 +45,7 @@ directories = "5"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tempfile = "3"
 walkdir = "2"
+hayagriva = { version = "0.10", default-features = false, features = ["archive"] }
 
 # SQLite + FTS5 + online backup
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }

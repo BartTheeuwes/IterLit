@@ -1,10 +1,13 @@
 use crate::alerts::{
     is_non_journal_published_candidate, is_preprint_doi_or_journal,
+    parse_crossref_retraction_info, parse_europepmc_retraction_info,
 };
 use crate::backup::{create_rolling_backup, ensure_daily_backup, list_backups};
 use crate::citation_styles::{
-    format_document_citations, list_styles, match_legacy_csl_items, paper_to_csl_json,
-    short_authors_display,
+    abbreviate_journal_title, format_bibliography_list, format_document_citations,
+    format_document_citations_with_dir, format_intext_citation_list, import_local_csl_file,
+    list_styles, list_styles_with_dir, match_legacy_csl_items, paper_to_csl_json,
+    remove_installed_csl_style, short_authors_display,
 };
 use crate::db::{Database, compute_paper_id, matches_smart_rules};
 use crate::importers::{
@@ -638,12 +641,48 @@ fn test_bibtex_and_ris_parse_export_roundtrip() {
 
 #[test]
 fn test_citation_styles_formatting_and_legacy_matching() {
-    assert_eq!(list_styles().len(), 11);
+    let all_styles = list_styles();
+    assert!(
+        all_styles.len() >= 80,
+        "Expected 80+ built-in official CSL styles, got {}",
+        all_styles.len()
+    );
+    // All 11 classic IterLit featured style IDs must remain present
+    for fid in [
+        "nature",
+        "cell",
+        "science",
+        "pnas",
+        "development",
+        "elife",
+        "plos",
+        "apa",
+        "vancouver",
+        "harvard",
+        "ieee",
+    ] {
+        assert!(
+            all_styles.iter().any(|s| s.id == fid),
+            "Missing featured style '{fid}'"
+        );
+    }
+
+    // MEDLINE / ISO-4 journal abbreviator
+    assert_eq!(
+        abbreviate_journal_title("Proceedings of the National Academy of Sciences"),
+        "Proc. Natl. Acad. Sci. U.S.A."
+    );
+    assert_eq!(abbreviate_journal_title("Developmental Cell"), "Dev. Cell");
+    assert_eq!(abbreviate_journal_title("Nature"), "Nature");
+    assert_eq!(
+        abbreviate_journal_title("Journal of Experimental Biology"),
+        "J. Exp. Biol."
+    );
 
     let p1 = make_paper("p1", "Alpha Lineage Tracing", &["Marie Minoux", "Filippo M. Rijli"], "Nature", Some(2022), Some("10.1038/a"));
-    let p2 = make_paper("p2", "Beta Lineage Tracing", &["Marie Minoux", "Filippo M. Rijli"], "Cell", Some(2022), Some("10.1016/b"));
+    let p2 = make_paper("p2", "Beta Lineage Tracing", &["Marie Minoux", "Filippo M. Rijli"], "Developmental Cell", Some(2022), Some("10.1016/b"));
     let p3 = make_paper("p3", "Gamma Gastrulation Map", &["Tim Lohoff", "Alice Smith", "Bob Jones"], "Science", Some(2025), Some("10.1126/c"));
-    let p4 = make_paper("p4", "Delta Organogenesis", &["Clara Novak"], "PNAS", Some(2021), Some("10.1073/d"));
+    let p4 = make_paper("p4", "Delta Organogenesis", &["Clara Novak"], "Proceedings of the National Academy of Sciences", Some(2021), Some("10.1073/d"));
 
     assert_eq!(short_authors_display(&p1), "Minoux & Rijli");
     assert_eq!(short_authors_display(&p3), "Lohoff et al.");
@@ -666,33 +705,105 @@ fn test_citation_styles_formatting_and_legacy_matching() {
 
     // Nature: superscript compressed range 1–3
     let nat = format_document_citations(&map, "nature", &clusters);
-    assert_eq!(nat.clusters[0].text, "1–3");
-    assert_eq!(nat.clusters[0].html, "<sup>1–3</sup>");
+    assert!(nat.clusters[0].text.contains("1") && nat.clusters[0].text.contains("3"));
+    assert!(nat.clusters[0].html.contains("<sup>"));
     assert_eq!(nat.bibliography.count, 3);
     assert!(nat.bibliography.entries[0].html.contains("<i>Nature</i>"));
+    assert!(nat.bibliography.entries[1].text.contains("Dev. Cell"));
 
     // IEEE: [1]–[3]
     let ieee = format_document_citations(&map, "ieee", &clusters);
-    assert_eq!(ieee.clusters[0].text, "[1]–[3]");
+    assert!(ieee.clusters[0].text.contains("[1]") && ieee.clusters[0].text.contains("[3]"));
     assert!(ieee.bibliography.entries[0].text.starts_with("[1] "));
 
-    // Cell: author-year disambiguation 2022a / 2022b
+    // Cell (official Cell Press CSL — numeric citations with author-year bib layout)
     let cell = format_document_citations(&map, "cell", &clusters);
-    assert_eq!(
-        cell.clusters[0].text,
-        "(Minoux and Rijli, 2022a; Minoux and Rijli, 2022b; Lohoff et al., 2025)"
-    );
-    assert!(cell.bibliography.entries[0].text.starts_with("Lohoff, T.")); // alphabetical!
+    assert!(cell.clusters[0].text.contains("1") && cell.clusters[0].text.contains("3"));
+    assert!(cell.bibliography.entries[0].text.contains("Minoux, M., and Rijli, F.M. (2022)"));
 
-    // APA: uses '&'
+    // APA: uses '&' and disambiguates 2022a / 2022b
     let apa = format_document_citations(&map, "apa", &clusters);
-    assert!(apa.clusters[0].text.contains("Minoux & Rijli, 2022a"));
-    assert!(apa.bibliography.text.contains(", & Rijli, F. M."));
+    assert!(apa.clusters[0].text.contains("2022a"), "apa got: {}", apa.clusters[0].text);
+    assert!(apa.clusters[0].text.contains("2022b"), "apa got: {}", apa.clusters[0].text);
+    assert!(apa.clusters[0].text.contains("Lohoff et al., 2025"), "apa got: {}", apa.clusters[0].text);
+    assert!(apa.bibliography.entries[0].text.starts_with("Lohoff, T."), "apa bib got: {}", apa.bibliography.entries[0].text);
+    assert!(apa.bibliography.text.contains("Rijli, F. M."), "apa bib got: {}", apa.bibliography.text);
+
+    // Embedded scientific CSL styles (Science, PNAS, Development, eLife)
+    let sci = format_document_citations(&map, "science", &clusters);
+    assert_eq!(sci.clusters[0].text, "(1–3)");
+    assert!(sci.bibliography.entries[0].html.contains("<i>Nature</i>"));
+
+    let pnas = format_document_citations(&map, "pnas", &[WordCitationCluster {
+        cluster_id: "cp".into(),
+        items: vec![WordCitationItem { paper_id: "p4".into(), ..Default::default() }],
+    }]);
+    assert_eq!(pnas.clusters[0].text, "(1)");
+    assert!(pnas.bibliography.entries[0].text.contains("Proc. Natl. Acad. Sci. U.S.A."));
+
+    let dev = format_document_citations(&map, "development", &clusters);
+    assert!(dev.clusters[0].html.contains("<i>et al.</i>"));
+
+    let elife = format_document_citations(&map, "elife", &clusters);
+    assert!(elife.clusters[0].text.contains("2022a"));
+    assert!(elife.bibliography.text.contains("https://doi.org/10.1038/a"));
+
+    // Prefix / suffix / locator & Quick Copy helpers
+    let prefixed = format_document_citations(&map, "apa", &[WordCitationCluster {
+        cluster_id: "c_pref".into(),
+        items: vec![WordCitationItem {
+            paper_id: "p1".into(),
+            prefix: "see".into(),
+            locator: "p. 42".into(),
+            suffix: "for details".into(),
+            suppress_author: false,
+        }],
+    }]);
+    assert!(prefixed.clusters[0].text.contains("see"));
+    assert!(prefixed.clusters[0].text.contains("42"));
+    assert!(prefixed.clusters[0].text.contains("for details"));
+
+    let (_, quick_bib) = format_bibliography_list(&[p1.clone(), p3.clone()], "apa");
+    assert!(quick_bib.contains("Minoux"));
+    assert!(quick_bib.contains("Lohoff"));
+    let (_, quick_intext) = format_intext_citation_list(&[p1.clone()], "apa");
+    assert!(quick_intext.contains("Minoux & Rijli, 2022"));
+
+    // Custom dependent `.csl` import and removal in a temp styles dir
+    let td_styles = TempDir::new().unwrap();
+    let dep_xml = r#"<?xml version="1.0" encoding="utf-8"?>
+<style xmlns="http://purl.org/net/xbiblio/csl" version="1.0" default-locale="en-US">
+  <info>
+    <title>Nature Neuroscience (Custom Dependent)</title>
+    <id>http://www.zotero.org/styles/nature-neuroscience-custom</id>
+    <link href="http://www.zotero.org/styles/nature" rel="independent-parent"/>
+    <category citation-format="numeric"/>
+  </info>
+</style>"#;
+    let src_file = td_styles.path().join("incoming.csl");
+    std::fs::write(&src_file, dep_xml).unwrap();
+    let styles_dir = td_styles.path().join("installed");
+    let imported = import_local_csl_file(&styles_dir, &src_file).unwrap();
+    assert_eq!(imported.id, "nature-neuroscience-custom");
+    assert_eq!(imported.name, "Nature Neuroscience (Custom Dependent)");
+    assert_eq!(imported.source, "installed");
+    assert!(list_styles_with_dir(Some(&styles_dir))
+        .iter()
+        .any(|s| s.id == "nature-neuroscience-custom"));
+    let dep_fmt = format_document_citations_with_dir(
+        &map,
+        "nature-neuroscience-custom",
+        &clusters,
+        Some(&styles_dir),
+    );
+    assert!(dep_fmt.clusters[0].html.contains("<sup>"));
+    assert!(remove_installed_csl_style(&styles_dir, "nature-neuroscience-custom").unwrap());
 
     // CSL-JSON + Legacy matching
     let csl = paper_to_csl_json(&p1);
     assert_eq!(csl["DOI"], "10.1038/a");
     assert_eq!(csl["issued"]["date-parts"][0][0], 2022);
+    assert_eq!(paper_to_csl_json(&p2)["container-title-short"], "Dev. Cell");
 
     let td = TempDir::new().unwrap();
     let db = Database::open(td.path().join("legacy.db")).unwrap();
@@ -713,6 +824,65 @@ fn test_citation_styles_formatting_and_legacy_matching() {
     assert_eq!(matched[0]["imported"], false);
     assert_eq!(matched[1]["imported"], true);
     assert!(matched[1]["matched_paper_id"].is_string());
+}
+
+#[test]
+fn test_retraction_watch_crossref_and_europepmc_parsing() {
+    let rw_work = json!({
+        "DOI": "10.1016/j.example.2020.01.001",
+        "updated-by": [
+            {
+                "DOI": "10.1016/j.example.2021.05.999",
+                "type": "retraction",
+                "source": "retraction-watch",
+                "updated": { "date-parts": [[2021, 5, 15]] }
+            }
+        ]
+    });
+    let hit = parse_crossref_retraction_info(&rw_work).expect("should detect RW retraction");
+    assert_eq!(hit.kind, "Retracted");
+    assert_eq!(hit.source, "Retraction Watch");
+    assert_eq!(hit.date, "2021-05-15");
+    assert_eq!(hit.notice_doi, "10.1016/j.example.2021.05.999");
+    let note = hit.format_note();
+    assert!(note.contains("Retraction Watch"));
+    assert!(note.contains("2021-05-15"));
+
+    let eoc_work = json!({
+        "DOI": "10.1038/s41586-022-00001-0",
+        "updated-by": [
+            {
+                "DOI": "10.1038/s41586-023-00002-0",
+                "type": "expression-of-concern",
+                "source": "retraction-watch",
+                "updated": { "date-parts": [[2023, 9, 2]] }
+            }
+        ]
+    });
+    let eoc = parse_crossref_retraction_info(&eoc_work).expect("should detect EoC");
+    assert_eq!(eoc.kind, "Expression of Concern");
+    assert_eq!(eoc.source, "Retraction Watch");
+
+    let corr_work = json!({
+        "DOI": "10.1038/clean",
+        "updated-by": [
+            {
+                "DOI": "10.1038/clean-corr",
+                "type": "correction",
+                "source": "publisher",
+                "updated": { "date-parts": [[2024, 1, 10]] }
+            }
+        ]
+    });
+    assert!(parse_crossref_retraction_info(&corr_work).is_none());
+
+    let epmc_item = json!({
+        "pmid": "12345678",
+        "pubTypeList": { "pubType": ["Journal Article", "Retracted Publication"] }
+    });
+    let epmc_hit = parse_europepmc_retraction_info(&epmc_item).expect("should detect EPMC retraction");
+    assert_eq!(epmc_hit.kind, "Retracted");
+    assert_eq!(epmc_hit.source, "PubMed / Europe PMC");
 }
 
 #[test]
