@@ -543,9 +543,47 @@ pub fn get_word_setup_status(certs_dir: &Path, word_addin_dir: &Path) -> WordSet
     }
 }
 
+/// Clear Microsoft Word's local Office Add-in Wef cache (safe when Word is closed)
+/// so updated add-in display names and ribbon icons (e.g. "IterLit Cite") appear immediately.
+pub fn clear_word_wef_cache() -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(base) = directories::BaseDirs::new() {
+            let wef_dir = base
+                .data_local_dir()
+                .join("Microsoft")
+                .join("Office")
+                .join("16.0")
+                .join("Wef");
+            if wef_dir.is_dir() {
+                return fs::remove_dir_all(&wef_dir).is_ok();
+            }
+        }
+        false
+    }
+    #[cfg(target_os = "macos")]
+    {
+        if let Some(base) = directories::BaseDirs::new() {
+            let wef_cache = base
+                .home_dir()
+                .join("Library/Containers/com.microsoft.Word/Data/Library/Caches/Microsoft/uls");
+            let mut cleared = false;
+            if wef_cache.is_dir() {
+                cleared |= fs::remove_dir_all(&wef_cache).is_ok();
+            }
+            return cleared;
+        }
+        false
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        false
+    }
+}
+
 /// Complete native Word Add-in setup in a single click (no Python, no OpenSSL, no Admin):
-/// generates & trusts localhost TLS cert, registers Word manifest, and embeds into
-/// `Normal.dotm` automatically when Microsoft Word is closed.
+/// generates & trusts localhost TLS cert, registers Word manifest, clears stale Office Wef
+/// ribbon cache when Word is closed, and embeds into `Normal.dotm` automatically.
 pub fn run_one_click_word_setup(
     certs_dir: &Path,
     word_addin_dir: &Path,
@@ -557,8 +595,21 @@ pub fn run_one_click_word_setup(
     let mut normal_installed_now = false;
     let mut notes: Vec<String> = Vec::new();
     let cur_normal = get_normal_template_status();
+    if !cur_normal.word_running {
+        let _ = clear_word_wef_cache();
+    }
     if cur_normal.normal_template_installed {
-        notes.push("Already active in Normal.dotm.".to_string());
+        if cur_normal.word_running {
+            notes.push(
+                "Manifest updated! Close and reopen Microsoft Word so the ribbon refreshes to 'IterLit Cite'."
+                    .to_string(),
+            );
+        } else {
+            notes.push(
+                "Already active in Normal.dotm and Word's ribbon cache was refreshed — open Word to see 'IterLit Cite'."
+                    .to_string(),
+            );
+        }
     } else if cur_normal.word_running {
         notes.push(
             "HTTPS & Word registration are ready! Close Microsoft Word, then click 'Install in Normal.dotm' so every new document loads IterLit Cite automatically."

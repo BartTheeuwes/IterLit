@@ -280,6 +280,62 @@ impl TextureCache {
         uploaded
     }
 
+/// Convert a rendered full-page PDF RGBA8 bitmap into a paper-transparent premultiplied
+/// `ColorImage` so highlights painted beneath the page shine cleanly through paper pixels
+/// while text glyphs stay 100% razor-sharp on top (and unhighlighted pixels composite back
+/// onto `page_bg` bit-for-bit identically).
+fn rgba_to_paper_transparent_image(
+    width: usize,
+    height: usize,
+    rgba: &[u8],
+    dark_invert: bool,
+) -> ColorImage {
+    let mut premul = Vec::with_capacity(rgba.len());
+    if !dark_invert {
+        // White paper (255, 255, 255) -> alpha = 0; pure black ink (0, 0, 0) -> alpha = 255, premul = (0, 0, 0).
+        // Exact mathematical Color-to-Alpha identity: src_pre + (1 - a) * 255 == (r - min) + min == r.
+        for px in rgba.chunks_exact(4) {
+            let r = px[0];
+            let g = px[1];
+            let b = px[2];
+            let min_c = r.min(g).min(b);
+            premul.push(r - min_c);
+            premul.push(g - min_c);
+            premul.push(b - min_c);
+            premul.push(255 - min_c);
+        }
+    } else {
+        // Dark PDF paper is #121826 (18, 24, 38) -> alpha = 0; crisp bright text (~236, 240, 246) -> ~opaque.
+        const BG: [f32; 3] = [18.0, 24.0, 38.0];
+        for px in rgba.chunks_exact(4) {
+            let rgb = [px[0] as f32, px[1] as f32, px[2] as f32];
+            let mut af = 0.0_f32;
+            for i in 0..3 {
+                let c = rgb[i];
+                let b = BG[i];
+                let req = if c > b {
+                    (c - b) / (255.0 - b)
+                } else if c < b {
+                    (b - c) / b
+                } else {
+                    0.0
+                };
+                if req > af {
+                    af = req;
+                }
+            }
+            let a_u8 = (af.clamp(0.0, 1.0) * 255.0).round() as u8;
+            let inv_a = 1.0 - (a_u8 as f32 / 255.0);
+            let max_pre = a_u8 as f32;
+            premul.push((rgb[0] - inv_a * BG[0]).clamp(0.0, max_pre).round() as u8);
+            premul.push((rgb[1] - inv_a * BG[1]).clamp(0.0, max_pre).round() as u8);
+            premul.push((rgb[2] - inv_a * BG[2]).clamp(0.0, max_pre).round() as u8);
+            premul.push(a_u8);
+        }
+    }
+    ColorImage::from_rgba_premultiplied([width, height], &premul)
+}
+
     /// Upload any completed RGBA8 bitmaps from `PdfEngine::poll_rendered()` into GPU textures.
     pub fn ingest_rendered(&mut self, ctx: &egui::Context, bitmaps: Vec<RenderedBitmap>) -> usize {
         let mut uploaded = 0usize;
@@ -290,10 +346,19 @@ impl TextureCache {
             if bmp.width == 0 || bmp.height == 0 || bmp.rgba.len() != expected {
                 continue;
             }
-            let color_img = ColorImage::from_rgba_unmultiplied(
-                [bmp.width as usize, bmp.height as usize],
-                &bmp.rgba,
-            );
+            let color_img = if bmp.crop_norm.is_some() {
+                ColorImage::from_rgba_unmultiplied(
+                    [bmp.width as usize, bmp.height as usize],
+                    &bmp.rgba,
+                )
+            } else {
+                Self::rgba_to_paper_transparent_image(
+                    bmp.width as usize,
+                    bmp.height as usize,
+                    &bmp.rgba,
+                    bmp.key.dark_invert,
+                )
+            };
             let name = match bmp.crop_norm {
                 Some(c) => format!(
                     "pdf_crop_{}_p{}_{}x{}_{:.3}_{:.3}_d{}",
@@ -4114,7 +4179,7 @@ fn render_pdf_pane(
                 Vec2::new(page_w, page_h),
             );
 
-            // Subtle page drop shadow + paper fill
+            // Subtle page drop shadow + Layer 1: solid paper fill
             let painter = ui.painter();
             let shadow_rect = page_rect.translate(Vec2::new(0.0, 2.0)).expand(1.0);
             painter.rect_filled(
@@ -4129,6 +4194,255 @@ fn render_pdf_pane(
             };
             painter.rect_filled(page_rect, CornerRadius::same(2), page_bg);
 
+            // Prepare page overlays & hovered annotation BEFORE painting the PDF ink texture so
+            // all highlight fills render in Layer 2 cleanly BENEATH the crisp PDF text glyphs!
+            let page_anns = anns_by_page.get(&pno);
+            let page_figs = figures_by_page.get(&pno);
+            let page_mentions = mentions_by_page.get(&pno);
+            let page_acronyms = acronyms_by_page.get(&pno);
+            let page_cites = cites_by_page.get(&pno);
+            let hovered_key = tab.hover_target.as_ref().map(|h| h.key());
+
+            let mut hovered_ann_id: Option<String> = None;
+            let mut hovered_ann_is_badge = false;
+            if tab.editing_note_popover.is_none()
+                && view_state.panel_editor.is_none()
+                && !middle_scroll_busy
+                && !any_btn_down
+                && !tab.hover_pointer_inside_card
+            {
+                if let (Some(anns), Some(ppos)) = (page_anns, pointer_hover_pos) {
+                    if viewport_rect.contains(ppos) && page_rect.expand(14.0).contains(ppos) {
+                        // 1. Comment badges (highest priority)
+                        for ann in anns.iter().rev().filter(|a| a.ann_type == "note") {
+                            let (center, anchored) = comment_badge_center(ann, page_rect);
+                            let hit_r = if anchored { 11.5 } else { 12.0 };
+                            if center.distance(ppos) <= hit_r {
+                                hovered_ann_id = Some(ann.id.clone());
+                                hovered_ann_is_badge = true;
+                                hovered_comment_badge_any = true;
+                                hovered_comment_preview = Some((
+                                    ann.clone(),
+                                    Rect::from_center_size(center, Vec2::splat(18.0)),
+                                ));
+                                break;
+                            }
+                        }
+
+                        // 2. Text-anchored comment rects (only when Hints is ON) OR highlights with non-empty comments
+                        if hovered_ann_id.is_none() && page_rect.contains(ppos) {
+                            let hnx = ((ppos.x - page_rect.left()) / page_rect.width()).clamp(0.0, 1.0);
+                            let hny = ((ppos.y - page_rect.top()) / page_rect.height()).clamp(0.0, 1.0);
+
+                            'ann_text_hit: for ann in anns.iter().rev() {
+                                let eligible = (view_state.show_hints
+                                    && ann.ann_type == "note"
+                                    && is_text_anchored_note(ann))
+                                    || (ann.ann_type == "highlight" && !ann.comment.trim().is_empty());
+                                if !eligible {
+                                    continue;
+                                }
+                                for r in &ann.rects {
+                                    if pt_in_norm_rect(hnx, hny, *r, 0.002) {
+                                        hovered_ann_id = Some(ann.id.clone());
+                                        hovered_comment_preview =
+                                            Some((ann.clone(), norm_to_screen_rect(*r, page_rect)));
+                                        break 'ann_text_hit;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---------------- LAYER 2: UNDER-TEXT HIGHLIGHT & TINT FILLS ----------------
+            // Drawn directly onto the paper fill BEFORE the paper-transparent PDF ink layer so
+            // black/white text glyphs stay 100% razor-sharp above every highlight!
+            if let Some(anns) = page_anns {
+                // 2a. Saved user highlights
+                for ann in anns.iter().filter(|a| a.ann_type == "highlight") {
+                    let is_hov = hovered_ann_id.as_deref() == Some(ann.id.as_str());
+                    let base_alpha = if view_state.dark_pdf { 112 } else { 155 };
+                    let fill = highlight_color32(&ann.color, base_alpha);
+                    let hov_fill = highlight_color32(&ann.color, if view_state.dark_pdf { 64 } else { 72 });
+                    for r in &ann.rects {
+                        let sr = norm_to_screen_rect(*r, page_rect);
+                        painter.rect_filled(sr, CornerRadius::same(2), fill);
+                        if is_hov {
+                            painter.rect_filled(sr, CornerRadius::same(2), hov_fill);
+                        }
+                    }
+                }
+
+                // 2b. Hovered/editing text-anchored comment fill tint
+                for ann in anns
+                    .iter()
+                    .filter(|a| a.ann_type == "note" && is_text_anchored_note(a))
+                {
+                    let is_hov = hovered_ann_id.as_deref() == Some(ann.id.as_str());
+                    let is_editing = tab
+                        .editing_note_popover
+                        .as_ref()
+                        .and_then(|e| e.existing_id.as_deref())
+                        == Some(ann.id.as_str());
+                    if is_hov || is_editing {
+                        let tint = highlight_color32(&ann.color, if view_state.dark_pdf { 96 } else { 120 });
+                        for r in &ann.rects {
+                            let sr = norm_to_screen_rect(*r, page_rect);
+                            painter.rect_filled(sr, CornerRadius::same(2), tint);
+                        }
+                    }
+                }
+            }
+
+            // 2c. Newly composed (unsaved) text-anchored comment fill tint
+            if let Some(comp) = &tab.editing_note_popover {
+                if comp.existing_id.is_none()
+                    && comp.page == pno
+                    && !comp.selected_text.trim().is_empty()
+                {
+                    let tint = highlight_color32(&comp.color, if view_state.dark_pdf { 96 } else { 120 });
+                    for r in &comp.rects {
+                        let sr = norm_to_screen_rect(*r, page_rect);
+                        painter.rect_filled(sr, CornerRadius::same(2), tint);
+                    }
+                }
+            }
+
+            // 2d. Jump-to-sentence yellow flash highlight fill
+            if let Some((ref flash_id, until)) = tab.flash_mention_id {
+                if let Some(m) = mention_by_id.get(flash_id.as_str()) {
+                    if m.page == pno {
+                        let alpha = (((until - now) / 2.6).clamp(0.0, 1.0) * 185.0) as u8;
+                        let flash_col = Color32::from_rgba_unmultiplied(250, 204, 21, alpha);
+                        let rects = if !m.excerpt_rects.is_empty() {
+                            &m.excerpt_rects
+                        } else {
+                            &m.rects
+                        };
+                        for r in rects {
+                            let sr = norm_to_screen_rect(*r, page_rect);
+                            painter.rect_filled(sr, CornerRadius::same(2), flash_col);
+                        }
+                    }
+                }
+            }
+
+            // 2e. Mention / Acronym / Citation hover & passive tint fills
+            if view_state.overlays.mentions {
+                if let Some(mentions) = page_mentions {
+                    for m in mentions {
+                        let is_hov =
+                            hovered_key.as_deref() == Some(format!("mention:{}", m.id).as_str());
+                        if !view_state.show_hints && !is_hov {
+                            continue;
+                        }
+                        let col = if m.figure_kind == "supplementary" {
+                            pal.supp
+                        } else {
+                            pal.accent
+                        };
+                        let alpha = if is_hov { 76 } else { 36 };
+                        for r in &m.rects {
+                            let sr = norm_to_screen_rect(*r, page_rect);
+                            painter.rect_filled(
+                                sr,
+                                CornerRadius::same(2),
+                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
+                            );
+                        }
+                    }
+                }
+            }
+            if view_state.overlays.acronyms {
+                if let Some(acrs) = page_acronyms {
+                    for (acr, bbox) in acrs {
+                        let sr = norm_to_screen_rect(*bbox, page_rect);
+                        let is_hov = hovered_key.as_deref()
+                            == Some(
+                                format!(
+                                    "acronym:{}:{:.0}:{:.0}",
+                                    acr.id,
+                                    sr.left(),
+                                    sr.top()
+                                )
+                                .as_str(),
+                            );
+                        if !view_state.show_hints && !is_hov {
+                            continue;
+                        }
+                        painter.rect_filled(
+                            sr,
+                            CornerRadius::same(2),
+                            Color32::from_rgba_unmultiplied(
+                                pal.acronym.r(),
+                                pal.acronym.g(),
+                                pal.acronym.b(),
+                                if is_hov { 72 } else { 30 },
+                            ),
+                        );
+                    }
+                }
+            }
+            if view_state.overlays.citations {
+                if let Some(cites) = page_cites {
+                    let (cr, cg, cb) = if view_state.dark_pdf {
+                        (0xa5, 0xb4, 0xfc)
+                    } else {
+                        (0x4f, 0x46, 0xe5)
+                    };
+                    for cm in cites {
+                        let is_hov =
+                            hovered_key.as_deref() == Some(format!("cite:{}", cm.id).as_str());
+                        if !view_state.show_hints && !is_hov {
+                            continue;
+                        }
+                        let tint = Color32::from_rgba_unmultiplied(
+                            cr,
+                            cg,
+                            cb,
+                            if is_hov { 84 } else { 34 },
+                        );
+                        for r in &cm.rects {
+                            let sr = citation_screen_rect(*r, page_rect);
+                            painter.rect_filled(sr, CornerRadius::same(2), tint);
+                        }
+                    }
+                }
+            }
+
+            // 2f. Ctrl+F Search Match highlight fills (under text)
+            if let Some(smatches) = search_by_page.get(&pno) {
+                for sm in smatches {
+                    let sr = norm_to_screen_rect(sm.rect, page_rect);
+                    let is_active = active_search_idx == Some(sm.index);
+                    let fill = if is_active {
+                        Color32::from_rgba_unmultiplied(249, 115, 22, 165)
+                    } else {
+                        Color32::from_rgba_unmultiplied(251, 191, 36, 130)
+                    };
+                    painter.rect_filled(sr, CornerRadius::same(2), fill);
+                }
+            }
+
+            // 2g. Active Text Drag Selection fills (under text)
+            if let Some(sel) = &tab.active_selection {
+                if sel.page == pno {
+                    let sel_fill = Color32::from_rgba_unmultiplied(
+                        59,
+                        130,
+                        246,
+                        if view_state.dark_pdf { 105 } else { 112 },
+                    );
+                    for r in &sel.rects {
+                        let sr = norm_to_screen_rect(*r, page_rect);
+                        painter.rect_filled(sr, CornerRadius::same(2), sel_fill);
+                    }
+                }
+            }
+
+            // ---------------- LAYER 3: PAPER-TRANSPARENT PDF INK LAYER ----------------
             // Fetch or request GPU page texture (with instant fallback scaling during Ctrl+Wheel zoom!)
             let mut retry_page_clicked = false;
             if let Some(ref pdf_path) = tab.pdf_path {
@@ -4310,70 +4624,8 @@ fn render_pdf_pane(
                 Color32::from_rgba_unmultiplied(100, 116, 139, 150),
             );
 
-            // ---------------- DRAW NATIVE GPU OVERLAYS ON THIS PAGE ----------------
-            let page_anns = anns_by_page.get(&pno);
-            let page_figs = figures_by_page.get(&pno);
-            let page_mentions = mentions_by_page.get(&pno);
-            let page_acronyms = acronyms_by_page.get(&pno);
-            let page_cites = cites_by_page.get(&pno);
-
-            // Pre-compute hovered annotation (comment badge, text-anchored comment span, or
-            // commented highlight) BEFORE painting overlays so highlights, underlines, halos,
-            // and the floating Comment Preview Card react immediately on the exact same frame!
-            let mut hovered_ann_id: Option<String> = None;
-            let mut hovered_ann_is_badge = false;
-            if tab.editing_note_popover.is_none()
-                && view_state.panel_editor.is_none()
-                && !middle_scroll_busy
-                && !any_btn_down
-                && !tab.hover_pointer_inside_card
-            {
-                if let (Some(anns), Some(ppos)) = (page_anns, pointer_hover_pos) {
-                    if viewport_rect.contains(ppos) && page_rect.expand(14.0).contains(ppos) {
-                        // 1. Comment badges (highest priority)
-                        for ann in anns.iter().rev().filter(|a| a.ann_type == "note") {
-                            let (center, anchored) = comment_badge_center(ann, page_rect);
-                            let hit_r = if anchored { 11.5 } else { 12.0 };
-                            if center.distance(ppos) <= hit_r {
-                                hovered_ann_id = Some(ann.id.clone());
-                                hovered_ann_is_badge = true;
-                                hovered_comment_badge_any = true;
-                                hovered_comment_preview = Some((
-                                    ann.clone(),
-                                    Rect::from_center_size(center, Vec2::splat(18.0)),
-                                ));
-                                break;
-                            }
-                        }
-
-                        // 2. Text-anchored comment rects (only when Hints is ON) OR highlights with non-empty comments
-                        if hovered_ann_id.is_none() && page_rect.contains(ppos) {
-                            let hnx = ((ppos.x - page_rect.left()) / page_rect.width()).clamp(0.0, 1.0);
-                            let hny = ((ppos.y - page_rect.top()) / page_rect.height()).clamp(0.0, 1.0);
-
-                            'ann_text_hit: for ann in anns.iter().rev() {
-                                let eligible = (view_state.show_hints
-                                    && ann.ann_type == "note"
-                                    && is_text_anchored_note(ann))
-                                    || (ann.ann_type == "highlight" && !ann.comment.trim().is_empty());
-                                if !eligible {
-                                    continue;
-                                }
-                                for r in &ann.rects {
-                                    if pt_in_norm_rect(hnx, hny, *r, 0.002) {
-                                        hovered_ann_id = Some(ann.id.clone());
-                                        hovered_comment_preview =
-                                            Some((ann.clone(), norm_to_screen_rect(*r, page_rect)));
-                                        break 'ann_text_hit;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
-            // 1. Saved user highlights (plus enhanced visual cue when a commented highlight is hovered)
+            // ---------------- LAYER 4: CRISP UNDERLINES, OUTLINES & INTERACTIVE CHROME ----------------
+            // 1. Saved highlight underlines & active/hover outlines (fills already painted under text)
             if let Some(anns) = page_anns {
                 for ann in anns.iter().filter(|a| a.ann_type == "highlight") {
                     let is_active = tab
@@ -4383,7 +4635,6 @@ fn render_pdf_pane(
                         == Some(ann.id.as_str());
                     let is_hov = hovered_ann_id.as_deref() == Some(ann.id.as_str());
                     let has_comment = !ann.comment.trim().is_empty();
-                    let fill = highlight_color32(&ann.color, if view_state.dark_pdf { 86 } else { 105 });
                     let accent_col = comment_accent_color(&ann.color, view_state.dark_pdf);
                     let outline_col = Color32::from_rgba_unmultiplied(
                         accent_col.r(),
@@ -4393,13 +4644,7 @@ fn render_pdf_pane(
                     );
                     for r in &ann.rects {
                         let sr = norm_to_screen_rect(*r, page_rect);
-                        painter.rect_filled(sr, CornerRadius::same(2), fill);
                         if is_hov {
-                            painter.rect_filled(
-                                sr,
-                                CornerRadius::same(2),
-                                highlight_color32(&ann.color, 68),
-                            );
                             painter.line_segment(
                                 [
                                     Pos2::new(sr.left(), sr.bottom()),
@@ -4442,8 +4687,7 @@ fn render_pdf_pane(
                 }
             }
 
-            // 1b. Saved text-anchored comments: draw NO underline/fill passively unless toolbar
-            // `Hints` is ON; illuminate with tint + 1.5px underline + outline when hovered or edited.
+            // 1b. Saved text-anchored comment underlines & outlines (hover/edit fill already under text)
             if let Some(anns) = page_anns {
                 for ann in anns
                     .iter()
@@ -4461,7 +4705,6 @@ fn render_pdf_pane(
                     }
                     let accent_col = comment_accent_color(&ann.color, view_state.dark_pdf);
                     if is_hov || is_editing {
-                        let tint = highlight_color32(&ann.color, 68);
                         let outline_col = Color32::from_rgba_unmultiplied(
                             accent_col.r(),
                             accent_col.g(),
@@ -4470,7 +4713,6 @@ fn render_pdf_pane(
                         );
                         for r in &ann.rects {
                             let sr = norm_to_screen_rect(*r, page_rect);
-                            painter.rect_filled(sr, CornerRadius::same(2), tint);
                             painter.line_segment(
                                 [
                                     Pos2::new(sr.left(), sr.bottom()),
@@ -4506,17 +4748,15 @@ fn render_pdf_pane(
                 }
             }
 
-            // 2. Tint + underline beneath a newly composed (unsaved) text-anchored comment
+            // 2. Underline beneath a newly composed (unsaved) text-anchored comment (fill already under text)
             if let Some(comp) = &tab.editing_note_popover {
                 if comp.existing_id.is_none()
                     && comp.page == pno
                     && !comp.selected_text.trim().is_empty()
                 {
                     let accent_col = comment_accent_color(&comp.color, view_state.dark_pdf);
-                    let tint = highlight_color32(&comp.color, 68);
                     for r in &comp.rects {
                         let sr = norm_to_screen_rect(*r, page_rect);
-                        painter.rect_filled(sr, CornerRadius::same(2), tint);
                         painter.line_segment(
                             [Pos2::new(sr.left(), sr.bottom()), Pos2::new(sr.right(), sr.bottom())],
                             Stroke::new(1.8, accent_col),
@@ -4524,27 +4764,6 @@ fn render_pdf_pane(
                     }
                 }
             }
-
-            // 3. Jump-to-sentence yellow flash highlight
-            if let Some((ref flash_id, until)) = tab.flash_mention_id {
-                if let Some(m) = mention_by_id.get(flash_id.as_str()) {
-                    if m.page == pno {
-                        let alpha = (((until - now) / 2.6).clamp(0.0, 1.0) * 145.0) as u8;
-                        let flash_col = Color32::from_rgba_unmultiplied(250, 204, 21, alpha);
-                        let rects = if !m.excerpt_rects.is_empty() {
-                            &m.excerpt_rects
-                        } else {
-                            &m.rects
-                        };
-                        for r in rects {
-                            let sr = norm_to_screen_rect(*r, page_rect);
-                            painter.rect_filled(sr, CornerRadius::same(2), flash_col);
-                        }
-                    }
-                }
-            }
-
-            let hovered_key = tab.hover_target.as_ref().map(|h| h.key());
 
             // 4. Figure panel frames: ALWAYS transparent fill + crisp dashed green outline!
             if view_state.overlays.panels {
@@ -4650,7 +4869,7 @@ fn render_pdf_pane(
                 }
             }
 
-            // 5. Passive hints for Figure Mentions
+            // 5. Crisp underlines for Figure Mentions (background tint already painted under text)
             if view_state.overlays.mentions {
                 if let Some(mentions) = page_mentions {
                     for m in mentions {
@@ -4664,14 +4883,8 @@ fn render_pdf_pane(
                         } else {
                             pal.accent
                         };
-                        let alpha = if is_hov { 58 } else { 28 };
                         for r in &m.rects {
                             let sr = norm_to_screen_rect(*r, page_rect);
-                            painter.rect_filled(
-                                sr,
-                                CornerRadius::same(2),
-                                Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), alpha),
-                            );
                             painter.line_segment(
                                 [
                                     Pos2::new(sr.left(), sr.bottom()),
@@ -4684,7 +4897,7 @@ fn render_pdf_pane(
                 }
             }
 
-            // 6. Passive hints for Acronyms
+            // 6. Crisp underlines for Acronyms (background tint already painted under text)
             if view_state.overlays.acronyms {
                 if let Some(acrs) = page_acronyms {
                     for (acr, bbox) in acrs {
@@ -4702,16 +4915,6 @@ fn render_pdf_pane(
                         if !view_state.show_hints && !is_hov {
                             continue;
                         }
-                        painter.rect_filled(
-                            sr,
-                            CornerRadius::same(2),
-                            Color32::from_rgba_unmultiplied(
-                                pal.acronym.r(),
-                                pal.acronym.g(),
-                                pal.acronym.b(),
-                                if is_hov { 54 } else { 22 },
-                            ),
-                        );
                         painter.line_segment(
                             [Pos2::new(sr.left(), sr.bottom()), Pos2::new(sr.right(), sr.bottom())],
                             Stroke::new(1.0, pal.acronym),
@@ -4720,7 +4923,7 @@ fn render_pdf_pane(
                 }
             }
 
-            // 7. Passive & hovered hints for Citation Mentions (min visible box + dashed indigo underline)
+            // 7. Crisp dashed underlines & hover outlines for Citation Mentions (tint already under text)
             if view_state.overlays.citations {
                 if let Some(cites) = page_cites {
                     let (cr, cg, cb, ul_alpha) = if view_state.dark_pdf {
@@ -4735,15 +4938,8 @@ fn render_pdf_pane(
                         if !view_state.show_hints && !is_hov {
                             continue;
                         }
-                        let tint = Color32::from_rgba_unmultiplied(
-                            cr,
-                            cg,
-                            cb,
-                            if is_hov { 66 } else { 26 },
-                        );
                         for r in &cm.rects {
                             let sr = citation_screen_rect(*r, page_rect);
-                            painter.rect_filled(sr, CornerRadius::same(2), tint);
                             paint_dashed_line(
                                 painter,
                                 Pos2::new(sr.left(), sr.bottom()),
@@ -4765,35 +4961,17 @@ fn render_pdf_pane(
                 }
             }
 
-            // 8. Ctrl+F Search Match Highlights (amber all, bright orange active)
+            // 8. Active Ctrl+F Search Match outline (fill already painted under text)
             if let Some(smatches) = search_by_page.get(&pno) {
                 for sm in smatches {
-                    let sr = norm_to_screen_rect(sm.rect, page_rect);
-                    let is_active = active_search_idx == Some(sm.index);
-                    let fill = if is_active {
-                        Color32::from_rgba_unmultiplied(249, 115, 22, 130)
-                    } else {
-                        Color32::from_rgba_unmultiplied(251, 191, 36, 95)
-                    };
-                    painter.rect_filled(sr, CornerRadius::same(2), fill);
-                    if is_active {
+                    if active_search_idx == Some(sm.index) {
+                        let sr = norm_to_screen_rect(sm.rect, page_rect);
                         painter.rect_stroke(
                             sr,
                             CornerRadius::same(2),
                             Stroke::new(1.6, Color32::from_rgb(234, 88, 12)),
                             StrokeKind::Outside,
                         );
-                    }
-                }
-            }
-
-            // 9. Active Text Drag Selection Rects
-            if let Some(sel) = &tab.active_selection {
-                if sel.page == pno {
-                    let sel_fill = Color32::from_rgba_unmultiplied(59, 130, 246, 82);
-                    for r in &sel.rects {
-                        let sr = norm_to_screen_rect(*r, page_rect);
-                        painter.rect_filled(sr, CornerRadius::same(2), sel_fill);
                     }
                 }
             }
@@ -6516,5 +6694,34 @@ mod tests {
             (screen_y - rel_y).abs() < 1e-2,
             "vertical point drifted across 7 inter-page gaps: screen_y={screen_y:.2} vs rel_y={rel_y:.2}"
         );
+    }
+
+    #[test]
+    fn paper_transparent_ink_keeps_text_sharp_above_highlights() {
+        // Light PDF: [white paper, black text, colored pastel blue plot pixel]
+        let light_rgba: Vec<u8> = vec![
+            255, 255, 255, 255, // paper
+            0, 0, 0, 255, // crisp black ink
+            120, 180, 240, 255, // pastel blue figure pixel
+        ];
+        let light_img = TextureCache::rgba_to_paper_transparent_image(3, 1, &light_rgba, false);
+
+        // 1. White paper becomes fully transparent so yellow highlight underneath is 100% pure
+        assert_eq!(light_img.pixels[0].a(), 0);
+        // 2. Black ink stays 100% opaque pure black (0, 0, 0, 255) on top of any highlight!
+        assert_eq!(light_img.pixels[1].to_array(), [0, 0, 0, 255]);
+        // 3. Pastel blue pixel composites over white paper bit-for-bit identically: pre + (255 - a) == orig
+        let [pr, pg, pb, pa] = light_img.pixels[2].to_array();
+        let inv = 255 - pa;
+        assert_eq!([pr + inv, pg + inv, pb + inv], [120, 180, 240]);
+
+        // Dark PDF: [dark slate paper (18,24,38), crisp light text (236,240,246)]
+        let dark_rgba: Vec<u8> = vec![
+            18, 24, 38, 255, // dark paper
+            236, 240, 246, 255, // crisp dark-mode text
+        ];
+        let dark_img = TextureCache::rgba_to_paper_transparent_image(2, 1, &dark_rgba, true);
+        assert_eq!(dark_img.pixels[0].a(), 0);
+        assert!(dark_img.pixels[1].a() >= 240, "dark-mode ink must stay opaque above highlights");
     }
 }

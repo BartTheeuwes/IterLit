@@ -341,6 +341,21 @@ def notify_running_iterlit() -> None:
         print("[INFO] IterLit will automatically start HTTPS on https://localhost:8443 next time you launch it.")
 
 
+def clear_word_wef_cache() -> None:
+    """Clear Microsoft Word's local Office Add-in Wef cache so updated display names/icons appear."""
+    system = platform.system()
+    if system == "Windows":
+        local_app = os.environ.get("LOCALAPPDATA")
+        if local_app:
+            wef_cache = Path(local_app) / "Microsoft" / "Office" / "16.0" / "Wef"
+            if wef_cache.is_dir():
+                try:
+                    shutil.rmtree(wef_cache)
+                    print(f"[OK] Cleared Word ribbon cache: {wef_cache}")
+                except Exception:
+                    print("[INFO] Close Microsoft Word and re-run setup to refresh the ribbon name/icon cache.")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Setup IterLit Microsoft Word Add-in")
     parser.add_argument("--uninstall", action="store_true", help="Remove IterLit Cite registration from Word")
@@ -351,6 +366,7 @@ def main() -> int:
 
     if args.uninstall:
         unregister_word_manifest()
+        clear_word_wef_cache()
         return 0
 
     cert_dir = Path(args.cert_dir) if args.cert_dir else (DATA_DIR / "certs")
@@ -360,6 +376,7 @@ def main() -> int:
 
     trust_cert_for_current_user(cert_file)
     register_word_manifest()
+    clear_word_wef_cache()
     notify_running_iterlit()
 
     print("\n============================================================")

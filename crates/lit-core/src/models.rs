@@ -404,7 +404,7 @@ impl Default for AppSettingsData {
             hide_preprint_banners: true,
             mouse_scroll_speed: 1.0,
             smooth_mouse_scroll: true,
-            close_to_tray: true,
+            close_to_tray: false,
             start_at_login: false,
         }
     }

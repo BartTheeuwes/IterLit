@@ -7,7 +7,7 @@
   xsi:type="TaskPaneApp">
 
   <Id>e7b4c2d1-9a68-4f13-b52e-84c9a1f73d06</Id>
-  <Version>1.0.0.0</Version>
+  <Version>1.0.1.0</Version>
   <ProviderName>IterLit</ProviderName>
   <DefaultLocale>en-US</DefaultLocale>
   <DisplayName DefaultValue="IterLit Cite" />

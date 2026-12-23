@@ -54,7 +54,7 @@ pub use word_docx::{
     remove_litreader_from_normal_template, remove_litreader_from_ooxml,
 };
 pub use word_setup::{
-    WordOneClickResult, WordSetupStatus, generate_localhost_tls_cert, get_word_setup_status,
-    is_localhost_cert_trusted, is_word_manifest_registered, register_word_manifest,
-    run_one_click_word_setup, trust_localhost_cert,
+    WordOneClickResult, WordSetupStatus, clear_word_wef_cache, generate_localhost_tls_cert,
+    get_word_setup_status, is_localhost_cert_trusted, is_word_manifest_registered,
+    register_word_manifest, run_one_click_word_setup, trust_localhost_cert,
 };
