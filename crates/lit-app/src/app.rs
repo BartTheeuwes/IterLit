@@ -10,12 +10,14 @@ use egui::{
     Vec2, ViewportCommand, pos2, vec2,
 };
 use lit_analyze::citation_graph::{GraphQuery, build_citation_graph};
+use lit_analyze::neural_panels::clear_neural_models_cache;
+use lit_analyze::ocr::{clear_ocr_cache, find_ort_dylib};
 use lit_analyze::pipeline::{
     AnalyzeOptions, analyze_pdf_progressive, attach_supplements_to_analysis,
     resegment_single_figure,
 };
 use lit_analyze::vlm_optional::refine_figure_panels_with_openai;
-use lit_bridge::{BridgeEvent, BridgeHandle, start_embedded_bridge};
+use lit_bridge::{BridgeEvent, BridgeHandle, WordPickerResolution, start_embedded_bridge};
 use lit_core::alerts::check_library_alerts;
 use lit_core::backup::{create_rolling_backup, ensure_daily_backup, list_backups};
 use lit_core::db::Database;
@@ -24,6 +26,10 @@ use lit_core::importers::{
     import_references_with_options,
 };
 use lit_core::metadata::{resolve_citation_reference, verify_paper_metadata};
+use lit_core::model_assets::{
+    ModelDownloadProgress, PanelModelsStatus, download_and_install_panel_models,
+    inspect_panel_models, install_panel_models_from_zip, resolve_writable_models_dir,
+};
 use lit_core::models::{
     ANALYSIS_VERSION, AnalysisProgressEvent, AppSettingsData, BackupEntry,
     CitationGraphResponse, CollectionItem, DuplicateGroupItem, FigureData, GraphPrefs,
@@ -38,7 +44,10 @@ use lit_core::word_docx::{
     create_litreader_starter_docx, enable_litreader_in_docx,
     install_litreader_in_normal_template, remove_litreader_from_normal_template,
 };
-use lit_core::word_setup::{WordSetupStatus, get_word_setup_status, run_one_click_word_setup};
+use lit_core::word_setup::{
+    WordSetupStatus, get_word_setup_status, install_global_word_plugin,
+    remove_all_word_integrations, remove_global_word_plugin, run_one_click_word_setup,
+};
 use lit_pdf::annot_export::export_annotated_pdf_bytes;
 use lit_pdf::annot_import::import_embedded_annotations_into_db;
 use lit_pdf::renderer::PdfEngine;
@@ -52,7 +61,7 @@ use crate::inspector_panel::PinnedItem;
 use crate::library_view::{LibraryAction, LibraryViewContext, LibraryViewState};
 use crate::modals::{
     DuplicatesModalState, ImportModalState, ModalAction, SettingsModalState,
-    SmartCollectionModalState,
+    SmartCollectionModalState, WordCiteModalState,
 };
 use crate::notes_hub::{NotesHubAction, NotesHubState};
 use crate::os_integration::{
@@ -75,6 +84,7 @@ pub enum AppMode {
 #[derive(Clone, Debug)]
 enum ToastAction {
     OpenDuplicates,
+    OpenSettings,
 }
 
 /// Asynchronous background job results delivered to the GPU UI thread without ever blocking rendering.
@@ -147,6 +157,12 @@ enum BgMessage {
         text: String,
     },
     OpenPaperAfterImport(String),
+    ModelsDownloadProgress(ModelDownloadProgress),
+    ModelsInstallFinished {
+        target_dir: PathBuf,
+        result: Result<PanelModelsStatus, String>,
+        manual: bool,
+    },
 }
 
 pub struct LitReaderApp {
@@ -190,6 +206,11 @@ pub struct LitReaderApp {
     cached_duplicate_groups: Vec<DuplicateGroupItem>,
     last_notified_dup_sig: String,
 
+    // Offline panel-detection ONNX model state
+    models_status: PanelModelsStatus,
+    models_downloading: bool,
+    models_download_label: Option<String>,
+
     // Other views & modals
     library_view: LibraryViewState,
     graph_view: CitationGraphState,
@@ -199,6 +220,7 @@ pub struct LitReaderApp {
     import_modal: ImportModalState,
     duplicates_modal: DuplicatesModalState,
     smart_modal: SmartCollectionModalState,
+    word_cite_modal: WordCiteModalState,
 
     // Background worker messaging & UX status
     bg_tx: Sender<BgMessage>,
@@ -338,6 +360,9 @@ impl LitReaderApp {
             duplicate_group_count: 0,
             cached_duplicate_groups: Vec::new(),
             last_notified_dup_sig: String::new(),
+            models_status: PanelModelsStatus::default(),
+            models_downloading: false,
+            models_download_label: None,
             library_view: LibraryViewState::new(),
             graph_view: CitationGraphState::new(graph_prefs),
             notes_hub: NotesHubState::new(),
@@ -346,6 +371,7 @@ impl LitReaderApp {
             import_modal: ImportModalState::new(),
             duplicates_modal: DuplicatesModalState::new(),
             smart_modal: SmartCollectionModalState::new(),
+            word_cite_modal: WordCiteModalState::new(),
             bg_tx,
             bg_rx,
             busy_tasks: 0,
@@ -380,6 +406,17 @@ impl LitReaderApp {
         // Silently populate duplicate badge count on startup when enabled
         if app.settings.auto_check_duplicates {
             app.spawn_background_duplicate_check(false);
+        }
+
+        // Inspect offline neural panel-detection models and auto-download in background if missing
+        app.models_status = inspect_panel_models(&app.paths.models_dir);
+        let is_headless = std::env::var("ITERLIT_HEADLESS")
+            .or_else(|_| std::env::var("LITREADER_HEADLESS"))
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let is_tour = std::env::args().any(|a| a == "--screenshot-tour");
+        if !app.models_status.all_installed && !is_headless && !is_tour {
+            app.spawn_panel_models_download(false);
         }
 
         app
@@ -1188,6 +1225,13 @@ impl LitReaderApp {
                     ctx.send_viewport_cmd(ViewportCommand::Visible(true));
                     ctx.send_viewport_cmd(ViewportCommand::Focus);
                 }
+                BridgeEvent::WordPickerRequested(req) => {
+                    self.reload_library_cache();
+                    self.word_cite_modal.open_for_request(req);
+                    self.window_hidden_to_tray = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
             }
             ctx.request_repaint();
         }
@@ -1579,6 +1623,9 @@ impl LitReaderApp {
                 } => {
                     self.settings_modal.busy = false;
                     if let Some(st) = status {
+                        self.settings_modal.word_global_installed = st.global_plugin.installed;
+                        self.settings_modal.word_global_supported = st.global_plugin.supported;
+                        self.settings_modal.word_startup_dir = st.global_plugin.startup_dir;
                         self.settings_modal.word_cert_trusted = st.cert_trusted;
                         self.settings_modal.word_manifest_registered = st.manifest_registered;
                         self.settings_modal.word_normal_installed =
@@ -1605,6 +1652,68 @@ impl LitReaderApp {
                 BgMessage::OpenPaperAfterImport(pid) => {
                     self.reload_library_cache();
                     self.open_paper_tab(&pid, true);
+                }
+                BgMessage::ModelsDownloadProgress(prog) => {
+                    let label = if prog.stage == "extracting" {
+                        "Extracting AI panel models...".to_string()
+                    } else if let Some(frac) = prog.fraction {
+                        format!("Downloading AI models ({:.0}%)...", frac * 100.0)
+                    } else {
+                        let mb = prog.downloaded_bytes as f64 / (1024.0 * 1024.0);
+                        format!("Downloading AI models ({mb:.1} MB)...")
+                    };
+                    self.models_download_label = Some(label.clone());
+                    self.settings_modal.models_downloading = true;
+                    self.settings_modal.models_download_progress = prog.fraction;
+                    self.settings_modal.models_download_label = Some(label);
+                }
+                BgMessage::ModelsInstallFinished {
+                    target_dir,
+                    result,
+                    manual,
+                } => {
+                    self.models_downloading = false;
+                    self.models_download_label = None;
+                    self.settings_modal.models_downloading = false;
+                    self.settings_modal.models_download_progress = None;
+                    self.settings_modal.models_download_label = None;
+                    match result {
+                        Ok(status) => {
+                            self.paths.models_dir = target_dir;
+                            clear_neural_models_cache();
+                            clear_ocr_cache();
+                            self.models_status = status.clone();
+                            self.settings_modal.models_status = status.clone();
+                            let msg = format!(
+                                "Offline panel-detection AI models ready ({}/{})!",
+                                status.installed_count, status.total_count
+                            );
+                            if manual || self.settings_modal.open {
+                                self.settings_modal.set_status(false, msg.clone());
+                            }
+                            self.push_toast(false, msg);
+                        }
+                        Err(err) => {
+                            warn!("AI panel models install failed: {err}");
+                            self.models_status = inspect_panel_models(&self.paths.models_dir);
+                            self.settings_modal.models_status = self.models_status.clone();
+                            if manual || self.settings_modal.open {
+                                self.settings_modal.set_status(
+                                    true,
+                                    format!("AI models download failed: {err}"),
+                                );
+                            }
+                            if manual {
+                                self.push_toast(true, format!("AI models install failed: {err}"));
+                            } else {
+                                self.push_toast_with_action(
+                                    false,
+                                    "Offline AI panel models not installed yet — download or import in Settings.",
+                                    ToastAction::OpenSettings,
+                                );
+                            }
+                        }
+                    }
                 }
             }
             ctx.request_repaint();
@@ -1703,12 +1812,84 @@ impl LitReaderApp {
             .ok();
     }
 
+    fn spawn_panel_models_download(&mut self, manual: bool) {
+        if self.models_downloading {
+            return;
+        }
+        self.models_downloading = true;
+        self.models_download_label = Some("Downloading AI models...".to_string());
+        self.settings_modal.models_downloading = true;
+        self.settings_modal.models_download_progress = Some(0.0);
+        self.settings_modal.models_download_label =
+            Some("Connecting to GitHub Releases...".to_string());
+        if manual {
+            self.settings_modal
+                .set_status(false, "Downloading offline panel-detection AI models (~100 MB)...");
+        }
+
+        let target_dir = resolve_writable_models_dir(&self.paths);
+        let tx = self.bg_tx.clone();
+        std::thread::Builder::new()
+            .name("iterlit-models-download".into())
+            .spawn(move || {
+                let tx_prog = tx.clone();
+                let res = download_and_install_panel_models(&target_dir, None, move |prog| {
+                    let _ = tx_prog.send(BgMessage::ModelsDownloadProgress(prog));
+                })
+                .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::ModelsInstallFinished {
+                    target_dir,
+                    result: res,
+                    manual,
+                });
+            })
+            .ok();
+    }
+
+    fn spawn_panel_models_zip_install(&mut self, zip_path: PathBuf) {
+        if self.models_downloading {
+            return;
+        }
+        self.models_downloading = true;
+        self.models_download_label = Some("Extracting AI panel models...".to_string());
+        self.settings_modal.models_downloading = true;
+        self.settings_modal.models_download_progress = Some(0.5);
+        self.settings_modal.models_download_label =
+            Some("Extracting AI panel models from ZIP...".to_string());
+        self.settings_modal
+            .set_status(false, format!("Installing models from {}...", zip_path.display()));
+
+        let target_dir = resolve_writable_models_dir(&self.paths);
+        let tx = self.bg_tx.clone();
+        std::thread::Builder::new()
+            .name("iterlit-models-zip-install".into())
+            .spawn(move || {
+                // Allow custom or official ZIP archives when manually imported by the user
+                let res = install_panel_models_from_zip(&zip_path, &target_dir, false)
+                    .map_err(|e| e.to_string());
+                let _ = tx.send(BgMessage::ModelsInstallFinished {
+                    target_dir,
+                    result: res,
+                    manual: true,
+                });
+            })
+            .ok();
+    }
+
     fn open_settings_modal(&mut self) {
         self.settings = self.db.get_settings().unwrap_or_default();
         let backups = list_backups(&self.paths.db_path).unwrap_or_default();
+        self.models_status = inspect_panel_models(&self.paths.models_dir);
+        self.settings_modal.models_status = self.models_status.clone();
+        self.settings_modal.models_ort_available = find_ort_dylib().is_some();
+        self.settings_modal.models_downloading = self.models_downloading;
+        self.settings_modal.models_download_label = self.models_download_label.clone();
         self.settings_modal.extension_dir = Some(self.paths.extension_dir.clone());
         self.settings_modal.word_addin_dir = Some(self.paths.word_addin_dir.clone());
         let ws = get_word_setup_status(&self.paths.certs_dir, &self.paths.word_addin_dir);
+        self.settings_modal.word_global_installed = ws.global_plugin.installed;
+        self.settings_modal.word_global_supported = ws.global_plugin.supported;
+        self.settings_modal.word_startup_dir = ws.global_plugin.startup_dir;
         self.settings_modal.word_normal_installed = ws.normal_template.normal_template_installed;
         self.settings_modal.word_cert_trusted = ws.cert_trusted;
         self.settings_modal.word_manifest_registered = ws.manifest_registered;
@@ -2593,6 +2774,84 @@ impl LitReaderApp {
                 }
                 ModalAction::OpenUrl(url) => {
                     let _ = open::that_detached(&url);
+                }
+                ModalAction::DownloadPanelModels => {
+                    self.spawn_panel_models_download(true);
+                }
+                ModalAction::InstallPanelModelsZip(zip_path) => {
+                    self.spawn_panel_models_zip_install(zip_path);
+                }
+                ModalAction::InstallGlobalWordPlugin => {
+                    match install_global_word_plugin(&self.paths.word_addin_dir) {
+                        Ok(st) => {
+                            self.settings_modal.word_global_installed = st.installed;
+                            self.settings_modal.word_global_supported = st.supported;
+                            self.settings_modal.word_startup_dir = st.startup_dir;
+                            self.settings_modal.set_status(
+                                false,
+                                st.message.unwrap_or_else(|| {
+                                    "Installed Global Word Plugin (IterLit.dotm)!".into()
+                                }),
+                            );
+                        }
+                        Err(err) => self.settings_modal.set_status(true, err.to_string()),
+                    }
+                }
+                ModalAction::RemoveGlobalWordPlugin => match remove_global_word_plugin() {
+                    Ok(st) => {
+                        self.settings_modal.word_global_installed = st.installed;
+                        self.settings_modal.word_startup_dir = st.startup_dir;
+                        self.settings_modal.set_status(
+                            false,
+                            st.message.unwrap_or_else(|| {
+                                "Removed Global Word Plugin (IterLit.dotm).".into()
+                            }),
+                        );
+                    }
+                    Err(err) => self.settings_modal.set_status(true, err.to_string()),
+                },
+                ModalAction::RemoveAllWordIntegrations => match remove_all_word_integrations() {
+                    Ok(msg) => {
+                        let ws = get_word_setup_status(
+                            &self.paths.certs_dir,
+                            &self.paths.word_addin_dir,
+                        );
+                        self.settings_modal.word_global_installed = ws.global_plugin.installed;
+                        self.settings_modal.word_normal_installed =
+                            ws.normal_template.normal_template_installed;
+                        self.settings_modal.word_manifest_registered = ws.manifest_registered;
+                        self.settings_modal.set_status(false, msg);
+                    }
+                    Err(err) => self.settings_modal.set_status(true, err.to_string()),
+                },
+                ModalAction::ResolveWordCite {
+                    session_id,
+                    style_id,
+                    items,
+                } => {
+                    if let Some(ref bridge) = self.bridge {
+                        let _ = bridge.resolve_word_picker(
+                            &session_id,
+                            WordPickerResolution::InsertOrUpdate { style_id, items },
+                        );
+                    }
+                }
+                ModalAction::ResolveWordStyle {
+                    session_id,
+                    style_id,
+                } => {
+                    if let Some(ref bridge) = self.bridge {
+                        let _ = bridge.resolve_word_picker(
+                            &session_id,
+                            WordPickerResolution::ChangeStyle { style_id },
+                        );
+                    }
+                }
+                ModalAction::CancelWordPicker { session_id } => {
+                    if let Some(ref bridge) = self.bridge {
+                        let _ = bridge
+                            .resolve_word_picker(&session_id, WordPickerResolution::Cancel);
+                    }
                 }
                 ModalAction::RunOneClickWordSetup => {
                     self.settings_modal.busy = true;
@@ -3766,6 +4025,14 @@ impl eframe::App for LitReaderApp {
                                 Color32::WHITE,
                                 Stroke::NONE,
                             ))
+                        } else if let Some(ref label) = self.models_download_label {
+                            Some((
+                                Icon::Loader,
+                                label.clone(),
+                                pal.accent_soft(self.dark_mode),
+                                pal.accent,
+                                Stroke::new(1.0, pal.accent.gamma_multiply(0.45)),
+                            ))
                         } else if let Some(ref label) = self.busy_label {
                             Some((
                                 Icon::Loader,
@@ -4335,6 +4602,10 @@ impl eframe::App for LitReaderApp {
             self.smart_modal
                 .show(&ctx, &self.collections, &all_tags),
         );
+        modal_actions.extend(
+            self.word_cite_modal
+                .show(&ctx, &self.papers, &self.collections),
+        );
         if !modal_actions.is_empty() {
             self.handle_modal_actions(modal_actions);
         }
@@ -4383,6 +4654,18 @@ impl eframe::App for LitReaderApp {
                                     if ui.add(btn).clicked() {
                                         toast_clicked_action = Some(ToastAction::OpenDuplicates);
                                     }
+                                } else if let Some(ToastAction::OpenSettings) = pending_action {
+                                    let btn = egui::Button::new(
+                                        RichText::new("Open Settings")
+                                            .color(Color32::WHITE)
+                                            .size(11.5)
+                                            .strong(),
+                                    )
+                                    .fill(pal.accent)
+                                    .corner_radius(CornerRadius::same(5));
+                                    if ui.add(btn).clicked() {
+                                        toast_clicked_action = Some(ToastAction::OpenSettings);
+                                    }
                                 }
                             });
                         });
@@ -4395,6 +4678,12 @@ impl eframe::App for LitReaderApp {
                     self.duplicates_modal.status_message = None;
                     self.duplicates_modal
                         .set_groups(self.cached_duplicate_groups.clone());
+                    self.toast = None;
+                    self.toast_action = None;
+                    ctx.request_repaint();
+                }
+                ToastAction::OpenSettings => {
+                    self.open_settings_modal();
                     self.toast = None;
                     self.toast_action = None;
                     ctx.request_repaint();

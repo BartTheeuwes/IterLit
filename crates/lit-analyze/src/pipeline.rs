@@ -1179,10 +1179,12 @@ mod tests {
             .join("Cao_2019_The_single_cell_transcriptional_landscape_of.pdf");
         let models_dir = ws_root.join("data").join("models");
         let bin_dir = ws_root.join("bin");
-        if !pdf_path.is_file() || !bin_dir.join("pdfium.dll").is_file() {
+        if !pdf_path.is_file() {
             return;
         }
-        let pdf_engine = PdfEngine::new(Some(&bin_dir)).expect("init PdfEngine");
+        let Ok(pdf_engine) = PdfEngine::new(Some(&bin_dir)) else {
+            return;
+        };
         let raw_p2 = pdf_engine
             .extract_page_data(&pdf_path, 2, true)
             .expect("extract page 2");

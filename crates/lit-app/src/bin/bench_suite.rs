@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use lit_analyze::pipeline::{AnalyzeOptions, analyze_pdf_progressive};

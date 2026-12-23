@@ -77,6 +77,7 @@ pub enum Icon {
     Loader,
     Pin,
     GitBranch,
+    #[allow(dead_code)]
     Sliders,
 }
 
@@ -860,6 +861,7 @@ pub fn draw_icon(ui: &mut Ui, icon: Icon, size: f32, color: Color32) -> Response
 }
 
 /// Crisp toolbar button with leading vector icon + label matching LitReader's `.icon-btn`.
+#[allow(dead_code)]
 pub fn icon_button(ui: &mut Ui, icon: Icon, label: &str, active: bool) -> Response {
     let dark = ui.visuals().dark_mode;
     let pal = theme::palette(dark);

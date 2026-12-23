@@ -24,7 +24,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libxcb-shape0-dev libxcb-xfixes0-dev pkg-config
+          sudo apt-get install -y libgtk-3-dev libayatana-appindicator3-dev libxdo-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev pkg-config
 
       - name: Install Rust stable toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -58,5 +58,6 @@ jobs:
 
       - name: Package extension ZIPs & validate Word Add-in bundle
         run: |
+          python3 scripts/build_word_dotm.py
           python3 scripts/package_extension.py --out-dir dist
           python3 word_addin/build_appsource_bundle.py --base-url "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"

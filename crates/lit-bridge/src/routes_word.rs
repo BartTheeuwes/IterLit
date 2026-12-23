@@ -1,4 +1,7 @@
-use crate::{BridgeEvent, BridgeState, tls};
+use crate::{
+    BridgeEvent, BridgeState, WordDocClusterMeta, WordDocMeta, WordPickerMode, WordPickerRequest,
+    WordPickerResolution, WordVbaSession, tls,
+};
 use axum::Json;
 use axum::Router;
 use axum::body::Bytes;
@@ -6,21 +9,28 @@ use axum::extract::{Multipart, Query, State};
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
+use base64::Engine as _;
 use lit_core::citation_styles::{
     format_document_citations, get_paper_authors, list_styles, match_legacy_csl_items,
     paper_to_csl_json, short_authors_display,
 };
-use lit_core::models::{PaperSummary, WordFormatRequest};
+use lit_core::models::{PaperSummary, WordCitationCluster, WordFormatRequest};
 use lit_core::word_docx::{
     create_litreader_starter_docx, enable_litreader_in_docx, get_normal_template_status,
     install_litreader_in_normal_template, remove_litreader_from_normal_template,
 };
+use lit_core::word_setup::{
+    get_global_word_plugin_status, install_global_word_plugin, remove_global_word_plugin,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
+use tokio::sync::Notify;
+use uuid::Uuid;
 
 pub fn router() -> Router<Arc<BridgeState>> {
     Router::new()
@@ -30,6 +40,20 @@ pub fn router() -> Router<Arc<BridgeState>> {
         .route("/api/word/match-legacy", post(word_match_legacy))
         .route("/api/word/https-status", get(word_https_status))
         .route("/api/word/start-https", post(word_start_https))
+        .route(
+            "/api/word/global-plugin-status",
+            get(word_global_plugin_status),
+        )
+        .route(
+            "/api/word/install-global-plugin",
+            post(word_install_global_plugin),
+        )
+        .route(
+            "/api/word/remove-global-plugin",
+            post(word_remove_global_plugin),
+        )
+        .route("/api/word/vba/start", post(word_vba_start))
+        .route("/api/word/vba/poll", get(word_vba_poll))
         .route(
             "/api/word/install-normal-template",
             post(word_install_normal_template),
@@ -436,6 +460,594 @@ async fn word_remove_normal_template(
         );
     }
     Ok(Json(status))
+}
+
+async fn word_global_plugin_status() -> Json<Value> {
+    let st = tokio::task::spawn_blocking(get_global_word_plugin_status)
+        .await
+        .unwrap_or_default();
+    Json(serde_json::to_value(st).unwrap_or_else(|_| json!({ "installed": false })))
+}
+
+async fn word_install_global_plugin(
+    State(state): State<Arc<BridgeState>>,
+) -> Result<Json<Value>, ApiError> {
+    let dir = state.paths.word_addin_dir.clone();
+    let st = tokio::task::spawn_blocking(move || install_global_word_plugin(&dir))
+        .await
+        .map_err(|e| ApiError::internal(format!("Task join error: {e}")))?
+        .map_err(map_normal_template_error)?;
+    Ok(Json(
+        serde_json::to_value(st).map_err(|e| ApiError::internal(e.to_string()))?,
+    ))
+}
+
+async fn word_remove_global_plugin() -> Result<Json<Value>, ApiError> {
+    let st = tokio::task::spawn_blocking(remove_global_word_plugin)
+        .await
+        .map_err(|e| ApiError::internal(format!("Task join error: {e}")))?
+        .map_err(map_normal_template_error)?;
+    Ok(Json(
+        serde_json::to_value(st).map_err(|e| ApiError::internal(e.to_string()))?,
+    ))
+}
+
+/* ==================== Global Word Plugin (IterLit.dotm) VBA Protocol ==================== */
+
+#[derive(Debug, Deserialize, Default)]
+struct WordVbaPollQuery {
+    #[serde(default)]
+    id: String,
+    #[serde(default = "default_poll_wait_ms")]
+    wait_ms: u64,
+}
+
+fn default_poll_wait_ms() -> u64 {
+    250
+}
+
+fn plain_ascii_response(body: String) -> Response {
+    (
+        StatusCode::OK,
+        [(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("text/plain; charset=utf-8"),
+        )],
+        body,
+    )
+        .into_response()
+}
+
+/// Escape any string to pure 7-bit ASCII using `\\`, `\n`, `\t`, and UTF-16 `\uXXXX`
+/// escapes so Windows and macOS Word VBA receive 100% lossless Unicode regardless of OS codepage.
+pub(crate) fn escape_vba_ascii(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str(r"\\"),
+            '\n' => out.push_str(r"\n"),
+            '\r' => {}
+            '\t' => out.push_str(r"\t"),
+            c if (c as u32) >= 0x20 && (c as u32) <= 0x7E => out.push(c),
+            c => {
+                let mut utf16 = [0u16; 2];
+                for unit in c.encode_utf16(&mut utf16) {
+                    out.push_str(&format!(r"\u{unit:04X}"));
+                }
+            }
+        }
+    }
+    out
+}
+
+fn unescape_vba_field(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('n') => out.push('\n'),
+                Some('t') => out.push('\t'),
+                Some(other) => out.push(other),
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+fn decode_html_entities(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let bytes = s.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = s[i..].find(';')
+        {
+            let entity = &s[i + 1..i + rel_semi];
+            let replaced = match entity {
+                "amp" => Some("&".to_string()),
+                "lt" => Some("<".to_string()),
+                "gt" => Some(">".to_string()),
+                "quot" => Some("\"".to_string()),
+                "apos" | "#39" | "#x27" | "#X27" => Some("'".to_string()),
+                "nbsp" => Some("\u{00A0}".to_string()),
+                "ndash" => Some("\u{2013}".to_string()),
+                "mdash" => Some("\u{2014}".to_string()),
+                e if e.starts_with("#x") || e.starts_with("#X") => u32::from_str_radix(&e[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                e if e.starts_with('#') => e[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                _ => None,
+            };
+            if let Some(rep) = replaced {
+                out.push_str(&rep);
+                i += rel_semi + 1;
+                continue;
+            }
+        }
+        let ch = s[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+/// Convert lightweight citation HTML (`<b>`, `<i>`, `<sup>`, entities) into `(flags, text)` runs
+/// where `flags` is 3 chars: `[B|0][I|0][S|0]`.
+pub(crate) fn html_to_vba_runs(html: &str) -> Vec<(String, String)> {
+    let mut runs: Vec<(String, String)> = Vec::new();
+    let mut bold_depth = 0usize;
+    let mut italic_depth = 0usize;
+    let mut sup_depth = 0usize;
+
+    let mut push_run = |b: bool, it: bool, sup: bool, raw_text: &str| {
+        if raw_text.is_empty() {
+            return;
+        }
+        let text = decode_html_entities(raw_text);
+        if text.is_empty() {
+            return;
+        }
+        let flags = format!(
+            "{}{}{}",
+            if b { 'B' } else { '0' },
+            if it { 'I' } else { '0' },
+            if sup { 'S' } else { '0' }
+        );
+        if let Some((last_flags, last_text)) = runs.last_mut()
+            && *last_flags == flags
+        {
+            last_text.push_str(&text);
+            return;
+        }
+        runs.push((flags, text));
+    };
+
+    let mut rest = html;
+    while !rest.is_empty() {
+        if let Some(lt) = rest.find('<') {
+            if lt > 0 {
+                push_run(bold_depth > 0, italic_depth > 0, sup_depth > 0, &rest[..lt]);
+            }
+            let after_lt = &rest[lt + 1..];
+            if let Some(gt) = after_lt.find('>') {
+                let tag_raw = after_lt[..gt].trim();
+                let closing = tag_raw.starts_with('/');
+                let tag_name = tag_raw
+                    .trim_start_matches('/')
+                    .split(|c: char| c.is_whitespace() || c == '/')
+                    .next()
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                match tag_name.as_str() {
+                    "b" | "strong" => {
+                        if closing {
+                            bold_depth = bold_depth.saturating_sub(1);
+                        } else {
+                            bold_depth += 1;
+                        }
+                    }
+                    "i" | "em" => {
+                        if closing {
+                            italic_depth = italic_depth.saturating_sub(1);
+                        } else {
+                            italic_depth += 1;
+                        }
+                    }
+                    "sup" => {
+                        if closing {
+                            sup_depth = sup_depth.saturating_sub(1);
+                        } else {
+                            sup_depth += 1;
+                        }
+                    }
+                    _ => {}
+                }
+                rest = &after_lt[gt + 1..];
+            } else {
+                push_run(bold_depth > 0, italic_depth > 0, sup_depth > 0, rest);
+                break;
+            }
+        } else {
+            push_run(bold_depth > 0, italic_depth > 0, sup_depth > 0, rest);
+            break;
+        }
+    }
+
+    if runs.is_empty() {
+        runs.push(("000".to_string(), decode_html_entities(html)));
+    }
+    runs
+}
+
+fn decode_word_doc_meta(meta_b64: &str, meta_json: &str) -> WordDocMeta {
+    if !meta_b64.trim().is_empty()
+        && let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(meta_b64.trim())
+        && let Ok(parsed) = serde_json::from_slice::<WordDocMeta>(&bytes)
+    {
+        return parsed;
+    }
+    if !meta_json.trim().is_empty()
+        && let Ok(parsed) = serde_json::from_str::<WordDocMeta>(meta_json.trim())
+    {
+        return parsed;
+    }
+    WordDocMeta::default()
+}
+
+fn encode_word_doc_meta_b64(meta: &WordDocMeta) -> String {
+    let json_bytes = serde_json::to_vec(meta).unwrap_or_else(|_| b"{}".to_vec());
+    base64::engine::general_purpose::STANDARD.encode(json_bytes)
+}
+
+fn compute_cited_paper_ids(order: &[String], meta: &WordDocMeta) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for cid in order {
+        if let Some(cl) = meta.clusters.get(cid) {
+            for item in &cl.items {
+                if !item.paper_id.is_empty() && seen.insert(item.paper_id.clone()) {
+                    out.push(item.paper_id.clone());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn build_vba_ok_payload(
+    state: &BridgeState,
+    doc_meta: &WordDocMeta,
+    order: &[String],
+    insert_cluster: Option<&str>,
+    delete_cluster: Option<&str>,
+    ensure_bib: bool,
+    renumber: bool,
+    msg: &str,
+) -> Result<String, String> {
+    let all_papers = state
+        .db
+        .list_papers()
+        .map_err(|e| format!("Failed to read IterLit library: {e}"))?;
+    let papers_by_id: HashMap<String, PaperSummary> = all_papers
+        .into_iter()
+        .filter(|p| !p.is_supplement)
+        .map(|p| (p.paper_id.clone(), p))
+        .collect();
+
+    let mut clusters: Vec<WordCitationCluster> = Vec::new();
+    let mut seen = HashSet::new();
+    for cid in order {
+        if seen.insert(cid.clone())
+            && let Some(cl) = doc_meta.clusters.get(cid)
+        {
+            clusters.push(WordCitationCluster {
+                cluster_id: cid.clone(),
+                items: cl.items.clone(),
+            });
+        }
+    }
+    if let Some(ins_cid) = insert_cluster
+        && seen.insert(ins_cid.to_string())
+        && let Some(cl) = doc_meta.clusters.get(ins_cid)
+    {
+        clusters.push(WordCitationCluster {
+            cluster_id: ins_cid.to_string(),
+            items: cl.items.clone(),
+        });
+    }
+
+    let formatted = format_document_citations(&papers_by_id, &doc_meta.style_id, &clusters);
+    let meta_b64 = encode_word_doc_meta_b64(doc_meta);
+
+    let mut out = String::with_capacity(2048);
+    out.push_str("STATUS=OK\n");
+    out.push_str(&format!("MSG={}\n", escape_vba_ascii(msg)));
+    out.push_str(&format!("STYLE_ID={}\n", escape_vba_ascii(&formatted.style.id)));
+    out.push_str(&format!("META_B64={meta_b64}\n"));
+    out.push_str(&format!(
+        "INSERT_CLUSTER={}\n",
+        insert_cluster.unwrap_or("")
+    ));
+    out.push_str(&format!(
+        "DELETE_CLUSTER={}\n",
+        delete_cluster.unwrap_or("")
+    ));
+    out.push_str(&format!("ENSURE_BIB={}\n", if ensure_bib { 1 } else { 0 }));
+    out.push_str(&format!("RENUMBER={}\n", if renumber { 1 } else { 0 }));
+
+    for cl in &formatted.clusters {
+        out.push_str(&format!("CL={}\n", cl.cluster_id));
+        for (flags, txt) in html_to_vba_runs(&cl.html) {
+            out.push_str(&format!("R={flags}\t{}\n", escape_vba_ascii(&txt)));
+        }
+    }
+
+    out.push_str(&format!("BIB_COUNT={}\n", formatted.bibliography.entries.len()));
+    for entry in &formatted.bibliography.entries {
+        out.push_str(&format!("B={}\n", entry.index));
+        for (flags, txt) in html_to_vba_runs(&entry.html) {
+            out.push_str(&format!("R={flags}\t{}\n", escape_vba_ascii(&txt)));
+        }
+    }
+
+    out.push_str("END\n");
+    Ok(out)
+}
+
+async fn word_vba_start(State(state): State<Arc<BridgeState>>, body: Bytes) -> Response {
+    let text = String::from_utf8_lossy(&body);
+    let mut action = String::new();
+    let mut active_cluster = String::new();
+    let mut order_raw = String::new();
+    let mut has_bib = false;
+    let mut meta_b64 = String::new();
+    let mut meta_json = String::new();
+
+    for line in text.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some((k, v)) = line.split_once('=') {
+            match k.trim() {
+                "ACTION" => action = v.trim().to_ascii_lowercase(),
+                "ACTIVE_CLUSTER" => active_cluster = v.trim().to_string(),
+                "ORDER" => order_raw = v.trim().to_string(),
+                "HAS_BIB" => has_bib = v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"),
+                "META_B64" => meta_b64 = v.trim().to_string(),
+                "META_JSON" => meta_json = unescape_vba_field(v),
+                _ => {}
+            }
+        }
+    }
+
+    let mut doc_meta = decode_word_doc_meta(&meta_b64, &meta_json);
+    let mut order: Vec<String> = order_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+        .collect();
+
+    // Prune orphaned metadata clusters that were manually deleted in Word
+    let active_set: HashSet<String> = order
+        .iter()
+        .cloned()
+        .chain(if active_cluster.is_empty() {
+            None
+        } else {
+            Some(active_cluster.clone())
+        })
+        .collect();
+    doc_meta.clusters.retain(|cid, _| active_set.contains(cid));
+    order.retain(|cid| doc_meta.clusters.contains_key(cid));
+
+    match action.as_str() {
+        "refresh" | "bib" => {
+            let ensure_bib = action == "bib";
+            let msg = if ensure_bib {
+                format!("Updated bibliography ({})", doc_meta.style_id)
+            } else {
+                format!("Refreshed citations ({})", doc_meta.style_id)
+            };
+            match build_vba_ok_payload(
+                &state, &doc_meta, &order, None, None, ensure_bib, false, &msg,
+            ) {
+                Ok(payload) => plain_ascii_response(payload),
+                Err(err) => plain_ascii_response(format!(
+                    "STATUS=ERROR\nMSG={}\nEND\n",
+                    escape_vba_ascii(&err)
+                )),
+            }
+        }
+        "cite" | "style" => {
+            let mode = if action == "style" {
+                WordPickerMode::Style
+            } else {
+                WordPickerMode::Cite
+            };
+            let active_opt = if !active_cluster.is_empty()
+                && doc_meta.clusters.contains_key(&active_cluster)
+            {
+                Some(active_cluster)
+            } else {
+                None
+            };
+            let initial_items = active_opt
+                .as_deref()
+                .and_then(|cid| doc_meta.clusters.get(cid))
+                .map(|c| c.items.clone())
+                .unwrap_or_default();
+            let cited_paper_ids = compute_cited_paper_ids(&order, &doc_meta);
+            let session_id = Uuid::new_v4().simple().to_string();
+            let notify = Arc::new(Notify::new());
+
+            let req = WordPickerRequest {
+                session_id: session_id.clone(),
+                mode,
+                style_id: doc_meta.style_id.clone(),
+                active_cluster_id: active_opt.clone(),
+                initial_items,
+                cited_paper_ids,
+            };
+
+            state.word_vba_sessions.insert_session(
+                session_id.clone(),
+                WordVbaSession {
+                    mode,
+                    active_cluster_id: active_opt,
+                    order,
+                    has_bib,
+                    doc_meta,
+                    resolution: None,
+                    notify,
+                    created_at: Instant::now(),
+                },
+            );
+
+            let _ = state.events_tx.send(BridgeEvent::WordPickerRequested(req));
+            let _ = state.events_tx.send(BridgeEvent::FocusAppWindow);
+
+            plain_ascii_response(format!("STATUS=PENDING\nSESSION={session_id}\nEND\n"))
+        }
+        _ => plain_ascii_response(format!(
+            "STATUS=ERROR\nMSG={}\nEND\n",
+            escape_vba_ascii(&format!("Unknown Word action: {action}"))
+        )),
+    }
+}
+
+async fn word_vba_poll(
+    State(state): State<Arc<BridgeState>>,
+    Query(query): Query<WordVbaPollQuery>,
+) -> Response {
+    let session_id = query.id.trim();
+    if session_id.is_empty() {
+        return plain_ascii_response("STATUS=ERROR\nMSG=Missing session id\nEND\n".to_string());
+    }
+
+    let notify_opt = {
+        let map = state.word_vba_sessions.sessions.lock();
+        let Some(sess) = map.get(session_id) else {
+            return plain_ascii_response("STATUS=CANCEL\nEND\n".to_string());
+        };
+        if sess.resolution.is_some() {
+            None
+        } else {
+            Some(sess.notify.clone())
+        }
+    };
+
+    if let Some(notify) = notify_opt {
+        let wait = Duration::from_millis(query.wait_ms.clamp(20, 3000));
+        let _ = tokio::time::timeout(wait, notify.notified()).await;
+    }
+
+    let finished = {
+        let mut map = state.word_vba_sessions.sessions.lock();
+        let is_done = map
+            .get(session_id)
+            .is_some_and(|s| s.resolution.is_some());
+        if is_done {
+            map.remove(session_id)
+        } else if !map.contains_key(session_id) {
+            return plain_ascii_response("STATUS=CANCEL\nEND\n".to_string());
+        } else {
+            return plain_ascii_response(format!("STATUS=PENDING\nSESSION={session_id}\nEND\n"));
+        }
+    };
+
+    let Some(mut sess) = finished else {
+        return plain_ascii_response("STATUS=CANCEL\nEND\n".to_string());
+    };
+    let resolution = sess.resolution.take().unwrap_or(WordPickerResolution::Cancel);
+
+    match resolution {
+        WordPickerResolution::Cancel => plain_ascii_response("STATUS=CANCEL\nEND\n".to_string()),
+        WordPickerResolution::ChangeStyle { style_id } => {
+            if !style_id.trim().is_empty() {
+                sess.doc_meta.style_id = style_id.trim().to_string();
+            }
+            let msg = format!("Switched citation style to {}", sess.doc_meta.style_id);
+            match build_vba_ok_payload(
+                &state,
+                &sess.doc_meta,
+                &sess.order,
+                None,
+                None,
+                false,
+                false,
+                &msg,
+            ) {
+                Ok(payload) => plain_ascii_response(payload),
+                Err(err) => plain_ascii_response(format!(
+                    "STATUS=ERROR\nMSG={}\nEND\n",
+                    escape_vba_ascii(&err)
+                )),
+            }
+        }
+        WordPickerResolution::InsertOrUpdate { style_id, items } => {
+            if !style_id.trim().is_empty() {
+                sess.doc_meta.style_id = style_id.trim().to_string();
+            }
+
+            let mut insert_cid: Option<String> = None;
+            let mut delete_cid: Option<String> = None;
+            let mut renumber = false;
+            let msg: String;
+
+            if let Some(existing_cid) = sess.active_cluster_id.clone() {
+                if items.is_empty() {
+                    sess.doc_meta.clusters.remove(&existing_cid);
+                    sess.order.retain(|c| c != &existing_cid);
+                    delete_cid = Some(existing_cid);
+                    msg = "Removed citation".to_string();
+                } else {
+                    sess.doc_meta
+                        .clusters
+                        .insert(existing_cid, WordDocClusterMeta { items });
+                    msg = format!("Updated citation ({})", sess.doc_meta.style_id);
+                }
+            } else {
+                if items.is_empty() {
+                    return plain_ascii_response("STATUS=CANCEL\nEND\n".to_string());
+                }
+                let had_existing = !sess.order.is_empty();
+                let new_cid = Uuid::new_v4().simple().to_string()[..8].to_string();
+                sess.doc_meta
+                    .clusters
+                    .insert(new_cid.clone(), WordDocClusterMeta { items });
+                sess.order.push(new_cid.clone());
+                insert_cid = Some(new_cid);
+                renumber = had_existing;
+                msg = format!("Inserted citation ({})", sess.doc_meta.style_id);
+            }
+
+            match build_vba_ok_payload(
+                &state,
+                &sess.doc_meta,
+                &sess.order,
+                insert_cid.as_deref(),
+                delete_cid.as_deref(),
+                false,
+                renumber,
+                &msg,
+            ) {
+                Ok(payload) => plain_ascii_response(payload),
+                Err(err) => plain_ascii_response(format!(
+                    "STATUS=ERROR\nMSG={}\nEND\n",
+                    escape_vba_ascii(&err)
+                )),
+            }
+        }
+    }
 }
 
 fn map_normal_template_error(err: anyhow::Error) -> ApiError {
@@ -997,6 +1609,7 @@ mod tests {
             https_running: Arc::new(AtomicBool::new(false)),
             http_port: 8000,
             https_port: 8443,
+            word_vba_sessions: Arc::new(crate::WordVbaSessionStore::new()),
         });
 
         let listener = TcpListener::bind("127.0.0.1:0")
@@ -1031,5 +1644,122 @@ mod tests {
                 .and_then(Value::as_str)
                 .is_some_and(|s| !s.is_empty())
         );
+    }
+
+    #[test]
+    fn test_html_to_vba_runs_and_ascii_escaping() {
+        let runs = html_to_vba_runs(
+            "1. G&ouml;ttgens, B. <i>et al.</i> <i>Nature</i> <b>626</b>, 1084&#x2013;1093 (2024).",
+        );
+        assert!(runs.iter().any(|(f, t)| f == "0I0" && t == "et al."));
+        assert!(runs.iter().any(|(f, t)| f == "B00" && t == "626"));
+
+        let sup_runs = html_to_vba_runs("<sup>1\u{2013}3</sup>");
+        assert_eq!(sup_runs, vec![("00S".to_string(), "1\u{2013}3".to_string())]);
+
+        let esc = escape_vba_ascii("Qiu \u{2013} P\u{00E9}rez\t\\");
+        assert_eq!(esc, r"Qiu \u2013 P\u00E9rez\t\\");
+        assert!(esc.is_ascii());
+    }
+
+    #[tokio::test]
+    async fn test_word_vba_cite_session_roundtrip() {
+        use lit_core::db::Database;
+        use lit_core::models::{MetadataUpdate, WordCitationItem};
+        use lit_core::paths::RuntimePaths;
+        use std::sync::atomic::AtomicBool;
+        use tokio::sync::broadcast;
+
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let paths = RuntimePaths::from_root(tmp.path().to_path_buf());
+        paths.ensure_dirs().expect("ensure_dirs");
+        let db = Database::open(&paths.db_path).expect("open test db");
+        let paper_id = "paper_vba_test_1";
+        let dummy_pdf = paths.pdfs_dir.join("qiu2024.pdf");
+        std::fs::write(&dummy_pdf, b"%PDF-1.4\n").expect("write dummy pdf");
+        let meta = MetadataUpdate {
+            title: Some("Single-cell atlas of mouse development".into()),
+            authors: Some("Chengxiang Qiu; Jay Shendure".into()),
+            authors_list: Some(vec!["Chengxiang Qiu".into(), "Jay Shendure".into()]),
+            journal: Some("Nature".into()),
+            year: Some(2024),
+            volume: Some("626".into()),
+            pages: Some("1084-1093".into()),
+            ..Default::default()
+        };
+        db.upsert_paper_record(paper_id, "qiu2024.pdf", &dummy_pdf, 10, false, None, Some(&meta))
+            .expect("add paper");
+
+        let (events_tx, mut events_rx) = broadcast::channel(8);
+        let state = Arc::new(BridgeState {
+            db,
+            paths,
+            pdf_engine: None,
+            events_tx,
+            https_running: Arc::new(AtomicBool::new(false)),
+            http_port: 8000,
+            https_port: 8443,
+            word_vba_sessions: Arc::new(crate::WordVbaSessionStore::new()),
+        });
+
+        // 1. Start cite session
+        let start_resp = word_vba_start(
+            State(state.clone()),
+            Bytes::from_static(b"ACTION=cite\nACTIVE_CLUSTER=\nORDER=\nHAS_BIB=0\n"),
+        )
+        .await;
+        let start_body = axum::body::to_bytes(start_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let start_txt = String::from_utf8_lossy(&start_body);
+        assert!(start_txt.contains("STATUS=PENDING\n"));
+        let session_id = start_txt
+            .lines()
+            .find_map(|l| l.strip_prefix("SESSION="))
+            .expect("session id")
+            .to_string();
+
+        // 2. Verify desktop app received WordPickerRequested event
+        let evt = events_rx.recv().await.expect("picker event");
+        match evt {
+            BridgeEvent::WordPickerRequested(req) => {
+                assert_eq!(req.session_id, session_id);
+                assert_eq!(req.mode, WordPickerMode::Cite);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
+
+        // 3. Resolve session from desktop Quick Cite Picker
+        assert!(state.word_vba_sessions.resolve(
+            &session_id,
+            WordPickerResolution::InsertOrUpdate {
+                style_id: "nature".into(),
+                items: vec![WordCitationItem {
+                    paper_id: paper_id.into(),
+                    ..Default::default()
+                }],
+            },
+        ));
+
+        // 4. Poll returns formatted runs + META_B64
+        let poll_resp = word_vba_poll(
+            State(state.clone()),
+            Query(WordVbaPollQuery {
+                id: session_id,
+                wait_ms: 50,
+            }),
+        )
+        .await;
+        let poll_body = axum::body::to_bytes(poll_resp.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let poll_txt = String::from_utf8_lossy(&poll_body);
+        assert!(poll_txt.contains("STATUS=OK\n"), "got: {poll_txt}");
+        assert!(poll_txt.contains("STYLE_ID=nature\n"));
+        assert!(poll_txt.contains("R=00S\t1\n"), "expected Nature superscript 1, got: {poll_txt}");
+        assert!(poll_txt.contains("BIB_COUNT=1\n"));
+        assert!(poll_txt.contains("R=0I0\tNature\n"), "expected italic Nature journal, got: {poll_txt}");
+        assert!(poll_txt.contains("R=B00\t626\n"), "expected bold volume 626, got: {poll_txt}");
+        assert!(poll_txt.is_ascii(), "wire payload must be pure 7-bit ASCII");
     }
 }

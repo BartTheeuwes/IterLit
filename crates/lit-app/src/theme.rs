@@ -134,6 +134,7 @@ impl LitPalette {
     }
 
     /// Subtle surface card frame with rounded corners and crisp border.
+    #[allow(dead_code)]
     #[inline]
     pub fn card_frame(&self, dark: bool) -> Frame {
         Frame::new()

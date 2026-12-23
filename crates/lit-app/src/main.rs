@@ -151,6 +151,7 @@ fn main() -> eframe::Result<()> {
         viewport = viewport.with_icon(icon);
     }
 
+    #[allow(unused_mut)]
     let mut native_options = eframe::NativeOptions {
         viewport,
         // Keep eframe UI persistence inside IterLit's data/ directory.

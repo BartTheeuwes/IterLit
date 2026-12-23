@@ -101,6 +101,12 @@ pub fn get_neural_models(models_dir: &Path) -> Arc<NeuralModels> {
     created
 }
 
+/// Clear cached `NeuralModels` handles (call after downloading or updating ONNX weights on disk
+/// so freshly installed models activate immediately without restarting the app).
+pub fn clear_neural_models_cache() {
+    NEURAL_CACHE.lock().clear();
+}
+
 impl NeuralModels {
     pub fn new(models_dir: &Path) -> Self {
         Self {

@@ -31,6 +31,7 @@ pub enum PinnedItem {
     PanelExcerpts {
         figure: FigureData,
         panel: PanelData,
+        #[allow(dead_code)]
         mentions: Vec<FigureMention>,
     },
 }
@@ -280,14 +281,15 @@ pub fn show_zoomable_figure(
         StrokeKind::Inside,
     );
 
-    // Handle cursor-anchored wheel zoom (1.0x..=6.0x) and consume scroll delta so parent doesn't scroll
+    // Handle cursor-anchored wheel/pinch zoom (1.0x..=6.0x) and consume scroll delta so parent doesn't scroll
     let hovered = response.hovered();
+    let mut zoomed_this_frame = false;
     if hovered {
         let (scroll_y, pinch_delta, pointer_pos) = ui.ctx().input_mut(|i| {
             let sy = i.smooth_scroll_delta.y;
             let zd = i.zoom_delta();
             let pos = i.pointer.hover_pos();
-            if sy.abs() > 0.01 {
+            if sy.abs() > 0.01 || (zd - 1.0).abs() > 1e-4 {
                 i.smooth_scroll_delta = Vec2::ZERO;
             }
             (sy, zd, pos)
@@ -302,6 +304,7 @@ pub fn show_zoomable_figure(
         };
 
         if (factor - 1.0).abs() > 1e-4 {
+            zoomed_this_frame = true;
             let prev_zoom = state.zoom;
             let next_zoom = (prev_zoom * factor).clamp(1.0, 6.0);
             if next_zoom <= 1.005 {
@@ -492,7 +495,7 @@ pub fn show_zoomable_figure(
         );
     }
 
-    dragging || response.is_pointer_button_down_on()
+    dragging || zoomed_this_frame || response.is_pointer_button_down_on()
 }
 
 /// Persistent UI state for the collapsible right-hand Figure Inspector Panel.

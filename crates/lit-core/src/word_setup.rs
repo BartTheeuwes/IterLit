@@ -12,7 +12,7 @@
 
 use crate::word_docx::{
     MANIFEST_ID, NormalTemplateStatus, get_normal_template_status,
-    install_litreader_in_normal_template,
+    install_litreader_in_normal_template, is_word_running, remove_litreader_from_normal_template,
 };
 use anyhow::{Context, Result, bail};
 use base64::Engine as _;
@@ -30,6 +30,23 @@ use std::os::windows::process::CommandExt;
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+/// Embedded fallback copy of the global Word Startup template (`IterLit.dotm`)
+/// so one-click installation works even if `iterlit.exe` is moved without `word_addin/`.
+pub const EMBEDDED_ITERLIT_DOTM: &[u8] = include_bytes!("../../../word_addin/IterLit.dotm");
+
+pub const GLOBAL_WORD_PLUGIN_FILENAME: &str = "IterLit.dotm";
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct GlobalWordPluginStatus {
+    pub startup_dir: String,
+    pub plugin_path: String,
+    pub installed: bool,
+    pub word_running: bool,
+    pub supported: bool,
+    pub message: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct WordSetupStatus {
@@ -37,6 +54,7 @@ pub struct WordSetupStatus {
     pub cert_trusted: bool,
     pub manifest_registered: bool,
     pub normal_template: NormalTemplateStatus,
+    pub global_plugin: GlobalWordPluginStatus,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -535,12 +553,308 @@ pub fn get_word_setup_status(certs_dir: &Path, word_addin_dir: &Path) -> WordSet
     let cert_trusted = cert_exists && is_localhost_cert_trusted(&cert_file);
     let manifest_registered = is_word_manifest_registered(word_addin_dir);
     let normal_template = get_normal_template_status();
+    let global_plugin = get_global_word_plugin_status();
     WordSetupStatus {
         cert_exists,
         cert_trusted,
         manifest_registered,
         normal_template,
+        global_plugin,
     }
+}
+
+/* ==================== Global Word STARTUP Plugin (IterLit.dotm) ==================== */
+
+/// Locate Microsoft Word's active Startup directory (`%APPDATA%\Microsoft\Word\STARTUP` on Windows,
+/// respecting any custom `STARTUP-PATH` set in Word Options, or Word's Startup folder on macOS).
+pub fn find_word_startup_dir() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        // Respect custom Startup folder configured in Word (File -> Options -> Advanced -> File Locations)
+        for office_ver in ["16.0", "15.0", "14.0"] {
+            let key = format!(r"HKCU\Software\Microsoft\Office\{office_ver}\Word\Options");
+            let mut cmd = Command::new("reg");
+            cmd.args(["query", &key, "/v", "STARTUP-PATH"])
+                .creation_flags(CREATE_NO_WINDOW);
+            if let Ok(out) = cmd.output()
+                && out.status.success()
+            {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                for line in stdout.lines() {
+                    let trimmed = line.trim();
+                    if let Some(pos) = trimmed.find("REG_") {
+                        let rest = &trimmed[pos..];
+                        let mut parts = rest.splitn(2, char::is_whitespace);
+                        let _reg_type = parts.next();
+                        if let Some(val) = parts.next() {
+                            let val = val.trim();
+                            if !val.is_empty() {
+                                let p = PathBuf::from(val);
+                                if p.is_absolute() {
+                                    return Some(p);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        std::env::var_os("APPDATA").map(|appdata| {
+            PathBuf::from(appdata)
+                .join("Microsoft")
+                .join("Word")
+                .join("STARTUP")
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        directories::BaseDirs::new().map(|b| {
+            let base = b
+                .home_dir()
+                .join("Library")
+                .join("Group Containers")
+                .join("UBF8T346G9.Office");
+            let localized = base
+                .join("User Content.localized")
+                .join("Startup.localized")
+                .join("Word");
+            if localized.exists() {
+                return localized;
+            }
+            let plain = base.join("User Content").join("Startup").join("Word");
+            if plain.exists() {
+                return plain;
+            }
+            localized
+        })
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        None
+    }
+}
+
+pub fn get_global_word_plugin_status() -> GlobalWordPluginStatus {
+    let Some(startup_dir) = find_word_startup_dir() else {
+        return GlobalWordPluginStatus {
+            supported: false,
+            word_running: is_word_running(),
+            ..Default::default()
+        };
+    };
+    let plugin_path = startup_dir.join(GLOBAL_WORD_PLUGIN_FILENAME);
+    let installed = plugin_path.is_file();
+    GlobalWordPluginStatus {
+        startup_dir: startup_dir.to_string_lossy().into_owned(),
+        plugin_path: plugin_path.to_string_lossy().into_owned(),
+        installed,
+        word_running: is_word_running(),
+        supported: true,
+        message: None,
+    }
+}
+
+/// Install or update the persistent Global Word Plugin (`IterLit.dotm`) into Word's `STARTUP`
+/// folder (works across every document — new and existing — on personal and work/university
+/// Microsoft 365 accounts with zero AppSource, zero Admin rights, and zero HTTPS certs).
+pub fn install_global_word_plugin(word_addin_dir: &Path) -> Result<GlobalWordPluginStatus> {
+    let Some(startup_dir) = find_word_startup_dir() else {
+        bail!("Automatic Global Word Plugin installation is supported on Windows and macOS.");
+    };
+    install_global_word_plugin_to_dir(word_addin_dir, &startup_dir)
+}
+
+/// Inner testable installer targeting a specific `startup_dir`.
+pub fn install_global_word_plugin_to_dir(
+    word_addin_dir: &Path,
+    startup_dir: &Path,
+) -> Result<GlobalWordPluginStatus> {
+    fs::create_dir_all(startup_dir).with_context(|| {
+        format!(
+            "Could not create Word Startup folder: {}",
+            startup_dir.display()
+        )
+    })?;
+
+    let dest = startup_dir.join(GLOBAL_WORD_PLUGIN_FILENAME);
+    let word_running = is_word_running();
+
+    // Prefer an on-disk `word_addin/IterLit.dotm` if present, otherwise use the embedded copy.
+    let disk_src = word_addin_dir.join(GLOBAL_WORD_PLUGIN_FILENAME);
+    let dotm_bytes: Vec<u8> = if disk_src.is_file() {
+        fs::read(&disk_src).unwrap_or_else(|_| EMBEDDED_ITERLIT_DOTM.to_vec())
+    } else {
+        EMBEDDED_ITERLIT_DOTM.to_vec()
+    };
+
+    if dotm_bytes.len() < 4 || &dotm_bytes[..2] != b"PK" {
+        bail!("Bundled IterLit.dotm appears invalid.");
+    }
+
+    // Write fresh bytes (NOT fs::copy) so Windows never copies a Mark-of-the-Web Zone.Identifier ADS.
+    if let Err(err) = fs::write(&dest, &dotm_bytes) {
+        if word_running || err.kind() == std::io::ErrorKind::PermissionDenied {
+            bail!(
+                "Microsoft Word is currently open and locking IterLit.dotm. Close all Word windows, then click again."
+            );
+        }
+        return Err(err).with_context(|| format!("Failed to write {}", dest.display()));
+    }
+
+    // Remove any lingering NTFS Zone.Identifier ADS just in case
+    #[cfg(target_os = "windows")]
+    {
+        let ads = format!("{}:Zone.Identifier", dest.display());
+        let _ = fs::remove_file(ads);
+    }
+
+    // Remove legacy LitReader.dotm if ever created
+    let legacy = startup_dir.join("LitReader.dotm");
+    if legacy.is_file() {
+        let _ = fs::remove_file(legacy);
+    }
+
+    let mut st = GlobalWordPluginStatus {
+        startup_dir: startup_dir.to_string_lossy().into_owned(),
+        plugin_path: dest.to_string_lossy().into_owned(),
+        installed: dest.is_file(),
+        word_running,
+        supported: true,
+        message: None,
+    };
+    st.message = Some(if word_running {
+        "Installed Global Word Plugin (IterLit.dotm)! Close and reopen Microsoft Word to see the new 'IterLit' tab next to References."
+            .to_string()
+    } else {
+        "Installed Global Word Plugin (IterLit.dotm)! Open Microsoft Word to see the permanent 'IterLit' tab right next to References on every document."
+            .to_string()
+    });
+    Ok(st)
+}
+
+/// Cleanly remove the Global Word Plugin (`IterLit.dotm`) from Word's `STARTUP` folder.
+pub fn remove_global_word_plugin() -> Result<GlobalWordPluginStatus> {
+    let Some(startup_dir) = find_word_startup_dir() else {
+        return Ok(GlobalWordPluginStatus {
+            supported: false,
+            message: Some("Word Startup folder was not found; nothing to remove.".to_string()),
+            ..Default::default()
+        });
+    };
+    remove_global_word_plugin_from_dir(&startup_dir)
+}
+
+/// Inner testable remover targeting a specific `startup_dir`.
+pub fn remove_global_word_plugin_from_dir(startup_dir: &Path) -> Result<GlobalWordPluginStatus> {
+    let dest = startup_dir.join(GLOBAL_WORD_PLUGIN_FILENAME);
+    let legacy = startup_dir.join("LitReader.dotm");
+    let word_running = is_word_running();
+    let mut removed_any = false;
+
+    for target in [&dest, &legacy] {
+        if target.is_file() {
+            if let Err(err) = fs::remove_file(target) {
+                if word_running || err.kind() == std::io::ErrorKind::PermissionDenied {
+                    bail!(
+                        "Microsoft Word is currently open and using {}. Close all Word windows, then click Remove Word Plugin again.",
+                        target
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or(GLOBAL_WORD_PLUGIN_FILENAME)
+                    );
+                }
+                return Err(err)
+                    .with_context(|| format!("Failed to remove {}", target.display()));
+            }
+            removed_any = true;
+        }
+    }
+
+    Ok(GlobalWordPluginStatus {
+        startup_dir: startup_dir.to_string_lossy().into_owned(),
+        plugin_path: dest.to_string_lossy().into_owned(),
+        installed: dest.is_file(),
+        word_running,
+        supported: true,
+        message: Some(if removed_any {
+            if word_running {
+                "Removed IterLit.dotm from Word's Startup folder! Restart Word and the IterLit tab will be completely gone."
+                    .to_string()
+            } else {
+                "Removed IterLit.dotm from Word's Startup folder! Microsoft Word is completely clean."
+                    .to_string()
+            }
+        } else {
+            "IterLit Global Word Plugin was not installed in Word's Startup folder.".to_string()
+        }),
+    })
+}
+
+/// Unregister the optional Office.js developer manifest from Microsoft Word.
+pub fn unregister_word_manifest() -> Result<bool> {
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("reg");
+        cmd.args([
+            "delete",
+            r"HKCU\Software\Microsoft\Office\16.0\Wef\Developer",
+            "/v",
+            MANIFEST_ID,
+            "/f",
+        ])
+        .creation_flags(CREATE_NO_WINDOW);
+        let ok = cmd.output().map(|o| o.status.success()).unwrap_or(false);
+        Ok(ok)
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let Some(base) = directories::BaseDirs::new() else {
+            return Ok(false);
+        };
+        let wef = base
+            .home_dir()
+            .join("Library/Containers/com.microsoft.Word/Data/Documents/wef");
+        let mut removed = false;
+        for name in ["iterlit-manifest.xml", "litreader-manifest.xml"] {
+            let p = wef.join(name);
+            if p.is_file() && fs::remove_file(&p).is_ok() {
+                removed = true;
+            }
+        }
+        Ok(removed)
+    }
+    #[cfg(not(any(target_os = "windows", target_os = "macos")))]
+    {
+        Ok(false)
+    }
+}
+
+/// Remove every IterLit Word integration (Global `IterLit.dotm` plugin, `Normal.dotm`
+/// WebExtension if present, `Wef\Developer` registration, and Word's stale Wef cache).
+pub fn remove_all_word_integrations() -> Result<String> {
+    let mut notes: Vec<String> = Vec::new();
+    let global_res = remove_global_word_plugin()?;
+    if let Some(m) = global_res.message {
+        notes.push(m);
+    }
+    if unregister_word_manifest().unwrap_or(false) {
+        notes.push("Unregistered Office.js Word manifest.".to_string());
+    }
+    let norm = get_normal_template_status();
+    if norm.normal_template_installed {
+        if norm.word_running {
+            notes.push(
+                "Close Word and click again to also remove the legacy Normal.dotm entry."
+                    .to_string(),
+            );
+        } else if remove_litreader_from_normal_template().is_ok() {
+            notes.push("Removed legacy Web Add-in from Normal.dotm.".to_string());
+        }
+    }
+    if !is_word_running() {
+        let _ = clear_word_wef_cache();
+    }
+    Ok(notes.join(" "))
 }
 
 /// Clear Microsoft Word's local Office Add-in Wef cache (safe when Word is closed)
@@ -676,5 +990,26 @@ mod tests {
         // Second call without force reuses existing cert
         let (_, _, created_again) = generate_localhost_tls_cert(tmp.path(), false).unwrap();
         assert!(!created_again);
+    }
+
+    #[test]
+    fn installs_and_removes_global_word_plugin_cleanly() {
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_addin_dir = tmp.path().join("word_addin");
+        let fake_startup_dir = tmp.path().join("STARTUP");
+
+        // Installs cleanly using embedded IterLit.dotm even when word_addin_dir is empty
+        let st_in = install_global_word_plugin_to_dir(&fake_addin_dir, &fake_startup_dir).unwrap();
+        assert!(st_in.installed);
+        let target = fake_startup_dir.join(GLOBAL_WORD_PLUGIN_FILENAME);
+        assert!(target.is_file());
+        let bytes = fs::read(&target).unwrap();
+        assert_eq!(&bytes[..2], b"PK");
+        assert!(bytes.len() > 1000);
+
+        // Removes cleanly with zero leftover files
+        let st_out = remove_global_word_plugin_from_dir(&fake_startup_dir).unwrap();
+        assert!(!st_out.installed);
+        assert!(!target.exists());
     }
 }

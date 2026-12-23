@@ -51,6 +51,7 @@ impl PaletteGroup {
 /// A single searchable item in the Command Palette.
 #[derive(Debug, Clone)]
 pub struct PaletteEntry {
+    #[allow(dead_code)]
     pub id: String,
     pub group: PaletteGroup,
     pub title: String,

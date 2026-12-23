@@ -4,6 +4,7 @@ pub mod citation_styles;
 pub mod db;
 pub mod importers;
 pub mod metadata;
+pub mod model_assets;
 pub mod models;
 pub mod oa_download;
 pub mod paths;
@@ -37,6 +38,12 @@ pub use metadata::{
     format_authors_display, resolve_citation_online_url, resolve_citation_reference,
     search_metadata_online, sequence_similarity, title_similarity, verify_paper_metadata,
 };
+pub use model_assets::{
+    DEFAULT_MODELS_BUNDLE_URL, ModelDownloadProgress, ModelFileSpec, ModelFileStatus,
+    PanelModelsStatus, REQUIRED_PANEL_MODELS, download_and_install_panel_models,
+    inspect_panel_models, install_panel_models_from_zip, resolve_models_bundle_url,
+    resolve_writable_models_dir,
+};
 pub use models::*;
 pub use oa_download::{download_open_access_paper, validate_pdf_bytes};
 pub use paths::RuntimePaths;
@@ -54,7 +61,11 @@ pub use word_docx::{
     remove_litreader_from_normal_template, remove_litreader_from_ooxml,
 };
 pub use word_setup::{
-    WordOneClickResult, WordSetupStatus, clear_word_wef_cache, generate_localhost_tls_cert,
-    get_word_setup_status, is_localhost_cert_trusted, is_word_manifest_registered,
-    register_word_manifest, run_one_click_word_setup, trust_localhost_cert,
+    EMBEDDED_ITERLIT_DOTM, GLOBAL_WORD_PLUGIN_FILENAME, GlobalWordPluginStatus, WordOneClickResult,
+    WordSetupStatus, clear_word_wef_cache, find_word_startup_dir, generate_localhost_tls_cert,
+    get_global_word_plugin_status, get_word_setup_status, install_global_word_plugin,
+    install_global_word_plugin_to_dir, is_localhost_cert_trusted, is_word_manifest_registered,
+    register_word_manifest, remove_all_word_integrations, remove_global_word_plugin,
+    remove_global_word_plugin_from_dir, run_one_click_word_setup, trust_localhost_cert,
+    unregister_word_manifest,
 };

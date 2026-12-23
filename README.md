@@ -183,19 +183,24 @@ Clip papers, open-access PDFs, and companion supplementary files from Chrome, Ed
 
 ## Quick Start (Download & Run)
 
-### 1. Desktop App (Windows)
-1. Download **`IterLit-Windows-x64.zip`** from the [Releases](https://github.com/barttheeuwes/IterLit/releases) page (`github.com/barttheeuwes/IterLit`).
-2. Unzip it anywhere (e.g. `Documents\IterLit`) and double-click **`iterlit.exe`** (or run `Launch IterLit.ps1`).
-3. *(Optional)* For offline local figure-panel detection & OCR, also download **`IterLit-AI-Models.zip`** from the same [Release](https://github.com/barttheeuwes/IterLit/releases) and unzip its `data/models/` folder inside your `IterLit` folder.
+### 1. Desktop App (Windows — All-in-One, Includes AI Panel Detection Models)
+- **One-Click Installer (Recommended):**
+  1. Download **`IterLit-Setup-x64.exe`** from the [Releases](https://github.com/barttheeuwes/IterLit/releases) page (`github.com/barttheeuwes/IterLit`).
+  2. Double-click to install (no administrator rights required). Everything is bundled out of the box: **IterLit**, PDFium, ONNX Runtime, **all 4 offline AI figure-panel detection & OCR models**, the Global Word Plugin (`IterLit.dotm`), and the Browser Extension.
+- **Portable ZIP (No Installer Needed):**
+  1. Download **`IterLit-Windows-x64.zip`** from the same [Releases](https://github.com/barttheeuwes/IterLit/releases) page.
+  2. Unzip anywhere (e.g. `Documents\IterLit`) and double-click **`iterlit.exe`** (or run `Launch IterLit.ps1`). All offline panel-detection models are included inside.
+- **Building from Source / macOS / Linux:**
+  - If `data/models/` is not present locally, IterLit automatically downloads and verifies the ~100 MB offline panel-detection models in the background on first launch (you can also download or import a local `IterLit-AI-Models.zip` anytime under **Settings → Offline Figure Panel Detection Models**).
 
-### 2. Native Microsoft Word Add-in (`IterLit Cite`)
-- **Desktop Word (Windows & macOS — 1 Click, No Admin Required):**
+### 2. Native Microsoft Word Plugin (`IterLit`)
+- **Global Word Plugin (Recommended — Windows & macOS, Works on University/Work Accounts):**
   1. Close Microsoft Word.
-  2. Open IterLit → **Settings** (`Ctrl+,`) → scroll to **Microsoft Word Add-in (IterLit Cite)** → click **Set Up Word Add-in (One-Click)**.
-  3. Click **Yes** if Windows asks to trust the local `localhost` HTTPS certificate.
-  4. Open Microsoft Word — **IterLit Cite** appears natively on your **References** and **Home** tabs!
-- **Word for the Web / Managed Microsoft 365 Accounts:**
-  - Hosted at **[barttheeuwes.github.io/IterLit](https://barttheeuwes.github.io/IterLit/)**. Upload `manifest.production.xml` (from [Releases](https://github.com/barttheeuwes/IterLit/releases) or [barttheeuwes.github.io/IterLit](https://barttheeuwes.github.io/IterLit/)) under **Home → Add-ins → More Add-ins → My Add-ins → Upload My Add-in**, or install **IterLit Cite** from Microsoft AppSource once published.
+  2. Open IterLit → **Settings** (`Ctrl+,`) → scroll to **Microsoft Word Integration** → click **Install Global Word Plugin**.
+  3. Open Microsoft Word — a permanent **IterLit** tab appears right next to **References** on **every** document (new and existing), with zero Microsoft Store, admin rights, or HTTPS certificates required.
+  4. Want it gone? Click **Remove Word Plugin** in the same Settings card (with Word closed) to delete `IterLit.dotm` from Word's Startup folder cleanly.
+- **Optional Word Web Add-in (Word for the Web / Side-Panel Taskpane):**
+  - Hosted at **[barttheeuwes.github.io/IterLit](https://barttheeuwes.github.io/IterLit/)** (or configure locally under **Optional: Word Web Add-in** in Settings). Uses the exact same `.docx` citation format, so documents work interchangeably between both!
 
 ### 3. Browser Extension (`IterLit Web Clipper`)
 - **From Browser Stores** *(once published — see [SHARING_GUIDE.md](SHARING_GUIDE.md))*: Install **IterLit Web Clipper** in one click from the Chrome Web Store, Microsoft Edge Add-ons, or Firefox Add-ons.
@@ -245,7 +250,7 @@ IterLit is a pure-Rust, local-first desktop application designed for speed and p
 ### Prerequisites
 - [Rust](https://rustup.rs/) stable toolchain (Edition 2024)
 - Prebuilt [PDFium](https://github.com/bblanchon/pdfium-binaries/releases) shared library placed in `bin/` (`pdfium.dll` on Windows, `libpdfium.dylib` on macOS, `libpdfium.so` on Linux)
-- *(Optional)* [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases) (`onnxruntime.dll`) in `bin/` and ONNX models in `data/models/`
+- [ONNX Runtime](https://github.com/microsoft/onnxruntime/releases) (`onnxruntime.dll` / `libonnxruntime.dylib` / `libonnxruntime.so`) in `bin/` — IterLit automatically downloads the 4 offline panel-detection & OCR ONNX models into `data/models/` on first launch (or you can place them manually).
 
 ### Workspace Crates
 - `crates/lit-core`: SQLite + FTS5 database, rolling backups, BibTeX/RIS & folder-matched PDF importer, CrossRef/OpenAlex/PubMed metadata verification, OA PDF/supplement downloader, 11 Word citation styles, OOXML `.docx`/`Normal.dotm` WebExtension helpers, and pure-Rust one-click Word TLS/manifest setup.
@@ -264,4 +269,9 @@ cargo build --release --bin iterlit
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+Copyright © 2026 **Bart Theeuwes**.
+
+IterLit is free and open-source software licensed under the **GNU Affero General Public License v3.0 (`AGPL-3.0-only`)** — see [LICENSE](LICENSE).
+
+- Everyone (individuals, students, academic labs, and commercial organizations) is free to download, use, and modify IterLit.
+- Anyone who distributes modified versions or runs a modified version as a network service must release their complete source code under the same AGPLv3 license — preventing closed-source commercial forks.

@@ -26,6 +26,7 @@ use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, 
 
 /// Auto-start registry / LaunchAgent identifier for IterLit.
 pub const AUTO_START_APP_NAME: &str = "IterLit";
+#[cfg(target_os = "windows")]
 const LEGACY_AUTO_START_APP_NAME: &str = "LitReaderRS";
 /// Distinct lock/port file inside `data_dir` for the single-instance localhost IPC listener.
 const SINGLE_INSTANCE_PORT_FILE: &str = "single-instance-port.txt";
@@ -570,6 +571,7 @@ impl SingleInstanceGuard {
     }
 
     /// Return the localhost TCP port bound by this primary instance.
+    #[cfg_attr(not(test), allow(dead_code))]
     #[inline]
     pub fn port(&self) -> u16 {
         self.port

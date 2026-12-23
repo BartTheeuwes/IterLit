@@ -3081,6 +3081,7 @@ dependencies = [
  "anyhow",
  "axum",
  "axum-server",
+ "base64 0.22.1",
  "chrono",
  "futures-util",
  "lit-core",
@@ -3095,6 +3096,7 @@ dependencies = [
  "tokio-stream",
  "tower-http",
  "tracing",
+ "uuid",
 ]
 
 [[package]]

@@ -49,6 +49,7 @@ BEGIN
     BEGIN
       VALUE "ProductName", "IterLit"
       VALUE "FileDescription", "IterLit Academic PDF Reader & Reference Manager"
+      VALUE "LegalCopyright", "Copyright (C) 2026 Bart Theeuwes (GNU AGPLv3)"
       VALUE "FileVersion", "0.1.0"
       VALUE "ProductVersion", "0.1.0"
       VALUE "OriginalFilename", "iterlit.exe"

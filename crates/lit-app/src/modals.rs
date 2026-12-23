@@ -1,14 +1,18 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 
 use egui::{
-    Align, Color32, ComboBox, Context, CornerRadius, Frame, Id, Layout, Margin, Modal, RichText,
-    ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
+    Align, Color32, ComboBox, Context, CornerRadius, Frame, Id, Key, Layout, Margin, Modal,
+    Modifiers, RichText, ScrollArea, Sense, Stroke, TextEdit, Ui, Vec2,
 };
 use crate::icons::{self, Icon};
+use lit_bridge::{WordPickerMode, WordPickerRequest};
+use lit_core::citation_styles::{format_document_citations, list_styles, short_authors_display};
+use lit_core::model_assets::PanelModelsStatus;
 use lit_core::models::{
-    AppSettingsData, BackupEntry, CollectionItem, DuplicateGroupItem, SmartCollectionItem,
-    SmartCollectionRules, default_highlight_labels, highlight_rgb_f32,
+    AppSettingsData, BackupEntry, CollectionItem, DuplicateGroupItem, PaperSummary,
+    SmartCollectionItem, SmartCollectionRules, WordCitationCluster, WordCitationItem,
+    default_highlight_labels, highlight_rgb_f32,
 };
 
 const HIGHLIGHT_COLOR_IDS: [&str; 6] = ["yellow", "green", "blue", "pink", "orange", "purple"];
@@ -33,11 +37,28 @@ pub enum ModalAction {
     ScanWatchedNow,
     OpenPath(PathBuf),
     OpenUrl(String),
+    DownloadPanelModels,
+    InstallPanelModelsZip(PathBuf),
+    InstallGlobalWordPlugin,
+    RemoveGlobalWordPlugin,
+    RemoveAllWordIntegrations,
     RunOneClickWordSetup,
     InstallNormalTemplate,
     RemoveNormalTemplate,
     OpenStarterDoc,
     EnableDocxFile(PathBuf),
+    ResolveWordCite {
+        session_id: String,
+        style_id: String,
+        items: Vec<WordCitationItem>,
+    },
+    ResolveWordStyle {
+        session_id: String,
+        style_id: String,
+    },
+    CancelWordPicker {
+        session_id: String,
+    },
     ImportReferencesFile {
         filename: String,
         content: String,
@@ -75,11 +96,19 @@ pub struct SettingsModalState {
     pub backups: Vec<BackupEntry>,
     pub extension_dir: Option<PathBuf>,
     pub word_addin_dir: Option<PathBuf>,
+    pub word_global_installed: bool,
+    pub word_global_supported: bool,
+    pub word_startup_dir: String,
     pub word_normal_installed: bool,
     pub word_https_running: bool,
     pub word_manifest_registered: bool,
     pub word_cert_trusted: bool,
     pub word_https_port: u16,
+    pub models_status: PanelModelsStatus,
+    pub models_ort_available: bool,
+    pub models_downloading: bool,
+    pub models_download_progress: Option<f32>,
+    pub models_download_label: Option<String>,
     pub status_message: Option<(bool, String)>, // (is_error, message)
     pub busy: bool,
 }
@@ -94,11 +123,19 @@ impl Default for SettingsModalState {
             backups: Vec::new(),
             extension_dir: None,
             word_addin_dir: None,
+            word_global_installed: false,
+            word_global_supported: true,
+            word_startup_dir: String::new(),
             word_normal_installed: false,
             word_https_running: false,
             word_manifest_registered: false,
             word_cert_trusted: false,
             word_https_port: 8443,
+            models_status: PanelModelsStatus::default(),
+            models_ort_available: false,
+            models_downloading: false,
+            models_download_progress: None,
+            models_download_label: None,
             status_message: None,
             busy: false,
         }
@@ -125,6 +162,7 @@ impl SettingsModalState {
         self.open = true;
     }
 
+    #[allow(dead_code)]
     pub fn set_status(&mut self, is_error: bool, message: impl Into<String>) {
         self.status_message = Some((is_error, message.into()));
     }
@@ -196,7 +234,140 @@ impl SettingsModalState {
                             );
                         });
 
-                        // ---- Section 2: AI Figure Panel Refinement (OpenAI) ----
+                        // ---- Section 2: Offline Automatic Figure Panel Detection Models ----
+                        let models_badge = if self.models_downloading {
+                            self.models_download_label
+                                .clone()
+                                .unwrap_or_else(|| "Downloading...".to_string())
+                        } else if self.models_status.all_installed {
+                            format!(
+                                "Ready ({}/{})",
+                                self.models_status.installed_count,
+                                self.models_status.total_count.max(4)
+                            )
+                        } else {
+                            format!(
+                                "Missing ({}/{})",
+                                self.models_status.installed_count,
+                                self.models_status.total_count.max(4)
+                            )
+                        };
+                        section_card(
+                            ui,
+                            dark,
+                            "Offline Figure Panel Detection Models (Local AI)",
+                            Some(models_badge.as_str()),
+                            |ui| {
+                                let ok_col = Color32::from_rgb(16, 185, 129);
+                                let off_col = Color32::from_rgb(148, 163, 184);
+                                let warn_col = Color32::from_rgb(217, 119, 6);
+                                ui.label(
+                                    RichText::new("Powers IterLit's automatic multi-panel figure cropping and panel-letter OCR completely offline on CPU (~100 MB download, zero API key required).")
+                                        .size(11.5)
+                                        .color(muted),
+                                );
+
+                                ui.horizontal_wrapped(|ui| {
+                                    paint_dot(
+                                        ui,
+                                        if self.models_ort_available { ok_col } else { warn_col },
+                                        4.0,
+                                    );
+                                    ui.label(
+                                        RichText::new(if self.models_ort_available {
+                                            "ONNX Runtime"
+                                        } else {
+                                            "ONNX Runtime missing"
+                                        })
+                                        .size(11.0)
+                                        .color(if self.models_ort_available { ok_col } else { warn_col }),
+                                    );
+                                    ui.add_space(6.0);
+
+                                    for f in &self.models_status.files {
+                                        paint_dot(
+                                            ui,
+                                            if f.installed { ok_col } else { off_col },
+                                            4.0,
+                                        );
+                                        ui.label(
+                                            RichText::new(&f.display_name)
+                                                .size(11.0)
+                                                .color(if f.installed { ok_col } else { muted }),
+                                        );
+                                        ui.add_space(5.0);
+                                    }
+                                });
+
+                                if self.models_downloading {
+                                    ui.add_space(2.0);
+                                    let frac = self.models_download_progress.unwrap_or(0.0).clamp(0.0, 1.0);
+                                    let label = self
+                                        .models_download_label
+                                        .as_deref()
+                                        .unwrap_or("Downloading AI panel models...");
+                                    ui.add(
+                                        egui::ProgressBar::new(frac)
+                                            .text(label)
+                                            .animate(true)
+                                            .desired_width(ui.available_width()),
+                                    );
+                                }
+
+                                ui.add_space(2.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    let dl_label = if self.models_downloading {
+                                        "Downloading..."
+                                    } else if self.models_status.all_installed {
+                                        "Re-download / Repair Models"
+                                    } else {
+                                        "Download AI Models (~100 MB)"
+                                    };
+                                    let dl_btn = if self.models_status.all_installed {
+                                        egui::Button::new(dl_label)
+                                    } else {
+                                        egui::Button::new(
+                                            RichText::new(dl_label)
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .fill(accent)
+                                    };
+                                    if ui
+                                        .add_enabled(!self.models_downloading && !self.busy, dl_btn)
+                                        .on_hover_text("Downloads and verifies IterLit-AI-Models.zip from GitHub Releases (models-v1)")
+                                        .clicked()
+                                    {
+                                        actions.push(ModalAction::DownloadPanelModels);
+                                    }
+
+                                    if ui
+                                        .add_enabled(
+                                            !self.models_downloading && !self.busy,
+                                            egui::Button::new("Import Models ZIP..."),
+                                        )
+                                        .on_hover_text("Install offline from a local IterLit-AI-Models.zip file")
+                                        .clicked()
+                                        && let Some(zip_path) = rfd::FileDialog::new()
+                                            .set_title("Select IterLit-AI-Models.zip")
+                                            .add_filter("ZIP Archive", &["zip"])
+                                            .pick_file()
+                                    {
+                                        actions.push(ModalAction::InstallPanelModelsZip(zip_path));
+                                    }
+
+                                    if !self.models_status.models_dir.as_os_str().is_empty()
+                                        && ui.button("Open Models Folder").clicked()
+                                    {
+                                        actions.push(ModalAction::OpenPath(
+                                            self.models_status.models_dir.clone(),
+                                        ));
+                                    }
+                                });
+                            },
+                        );
+
+                        // ---- Section 3: AI Figure Panel Refinement (OpenAI) ----
                         let key_badge = if self.draft.openai_api_key_set {
                             let masked = if self.draft.openai_api_key_masked.is_empty() {
                                 "configured"
@@ -629,134 +800,253 @@ impl SettingsModalState {
                             },
                         );
 
-                        // ---- Section 9: Microsoft Word Add-in ("IterLit Cite") ----
+                        // ---- Section 9: Microsoft Word Integration ----
                         let word_all_ready = self.word_https_running
                             && self.word_manifest_registered
                             && self.word_cert_trusted;
-                        let word_badge = if word_all_ready && self.word_normal_installed {
-                            format!("Active in Word (:{})", self.word_https_port)
+                        let word_badge = if self.word_global_installed {
+                            "Global Plugin Active".to_string()
+                        } else if word_all_ready && self.word_normal_installed {
+                            format!("Web Add-in Active (:{})", self.word_https_port)
                         } else if word_all_ready {
-                            format!("Ready (:{})", self.word_https_port)
-                        } else if self.word_https_running {
-                            format!("HTTPS :{}", self.word_https_port)
+                            format!("Web Add-in Ready (:{})", self.word_https_port)
                         } else {
-                            "Not set up".to_string()
+                            "Not installed".to_string()
                         };
                         section_card(
                             ui,
                             dark,
-                            "Microsoft Word Add-in (IterLit Cite)",
+                            "Microsoft Word Integration",
                             Some(word_badge.as_str()),
                             |ui| {
+                                let ok_col = Color32::from_rgb(16, 185, 129);
+                                let off_col = Color32::from_rgb(148, 163, 184);
+                                let danger_fill = if dark {
+                                    Color32::from_rgb(153, 27, 27)
+                                } else {
+                                    Color32::from_rgb(220, 38, 38)
+                                };
+
+                                // Primary: Zotero-style Global Word STARTUP Plugin (IterLit.dotm)
                                 ui.label(
-                                    RichText::new("Insert citations from your library, switch between 11 journal styles, auto-update bibliographies, and add IterLit Cite natively to Word's References & Home tabs.")
+                                    RichText::new("Global Word Plugin (Recommended — works on all documents & university/work accounts)")
+                                        .size(12.0)
+                                        .strong(),
+                                );
+                                ui.label(
+                                    RichText::new("Adds a permanent 'IterLit' tab right next to References across every new and existing Word document. Zero Microsoft Store, zero admin rights, and zero HTTPS certificates — and removable in one click.")
                                         .size(11.5)
                                         .color(muted),
                                 );
 
-                                // Live setup status indicators
-                                let ok_col = Color32::from_rgb(16, 185, 129);
-                                let off_col = Color32::from_rgb(148, 163, 184);
                                 ui.horizontal_wrapped(|ui| {
-                                    for (label, ok) in [
-                                        ("HTTPS Bridge", self.word_https_running),
-                                        ("Cert Trusted", self.word_cert_trusted),
-                                        ("Word Registered", self.word_manifest_registered),
-                                        ("Normal.dotm", self.word_normal_installed),
-                                    ] {
-                                        paint_dot(ui, if ok { ok_col } else { off_col }, 4.5);
-                                        ui.label(
-                                            RichText::new(label)
-                                                .size(11.0)
-                                                .color(if ok { ok_col } else { muted }),
-                                        );
-                                        ui.add_space(6.0);
+                                    paint_dot(
+                                        ui,
+                                        if self.word_global_installed { ok_col } else { off_col },
+                                        4.5,
+                                    );
+                                    let status_lbl = if self.word_global_installed {
+                                        "Installed in Word STARTUP (IterLit.dotm)"
+                                    } else {
+                                        "Not installed in Word STARTUP"
+                                    };
+                                    let lbl_resp = ui.label(
+                                        RichText::new(status_lbl)
+                                            .size(11.5)
+                                            .color(if self.word_global_installed { ok_col } else { muted }),
+                                    );
+                                    if !self.word_startup_dir.is_empty() {
+                                        lbl_resp.on_hover_text(format!(
+                                            "Word Startup folder: {}",
+                                            self.word_startup_dir
+                                        ));
                                     }
                                 });
 
                                 ui.add_space(2.0);
                                 ui.horizontal_wrapped(|ui| {
-                                    let setup_label = if word_all_ready && self.word_normal_installed {
-                                        "Re-run Word Setup"
+                                    let install_label = if self.word_global_installed {
+                                        "Update / Reinstall Global Plugin"
                                     } else {
-                                        "Set Up Word Add-in (One-Click)"
+                                        "Install Global Word Plugin"
                                     };
-                                    let setup_btn = if word_all_ready && self.word_normal_installed {
-                                        egui::Button::new(setup_label)
+                                    let install_btn = if self.word_global_installed {
+                                        egui::Button::new(install_label)
                                     } else {
                                         egui::Button::new(
-                                            RichText::new(setup_label).color(Color32::WHITE).strong(),
+                                            RichText::new(install_label)
+                                                .color(Color32::WHITE)
+                                                .strong(),
                                         )
                                         .fill(accent)
                                     };
                                     if ui
-                                        .add_enabled(!self.busy, setup_btn)
+                                        .add_enabled(
+                                            !self.busy && self.word_global_supported,
+                                            install_btn,
+                                        )
                                         .on_hover_text(
-                                            "Generates & trusts a local HTTPS cert, registers IterLit Cite with Microsoft Word, starts HTTPS, and installs into Normal.dotm (no Python or Admin needed). Close Word first for Normal.dotm.",
+                                            "Copies IterLit.dotm into Microsoft Word's Startup folder so the IterLit tab appears automatically on every document.",
                                         )
                                         .clicked()
                                     {
-                                        actions.push(ModalAction::RunOneClickWordSetup);
+                                        actions.push(ModalAction::InstallGlobalWordPlugin);
                                     }
 
-                                    if self.word_normal_installed {
+                                    if self.word_global_installed {
+                                        let remove_btn = egui::Button::new(
+                                            RichText::new("Remove Word Plugin")
+                                                .color(Color32::WHITE)
+                                                .strong(),
+                                        )
+                                        .fill(danger_fill);
                                         if ui
-                                            .add_enabled(
-                                                !self.busy,
-                                                egui::Button::new("Remove from Normal.dotm"),
-                                            )
+                                            .add_enabled(!self.busy, remove_btn)
                                             .on_hover_text(
-                                                "Close Microsoft Word first before modifying Normal.dotm",
+                                                "Cleanly deletes IterLit.dotm from Word's Startup folder so the IterLit tab is completely removed (close Word first).",
                                             )
                                             .clicked()
                                         {
-                                            actions.push(ModalAction::RemoveNormalTemplate);
+                                            actions.push(ModalAction::RemoveGlobalWordPlugin);
                                         }
-                                    } else if ui
-                                        .add_enabled(
-                                            !self.busy,
-                                            egui::Button::new("Install in Normal.dotm"),
-                                        )
-                                        .on_hover_text(
-                                            "Close Microsoft Word first; backs up your original Normal.dotm automatically",
-                                        )
-                                        .clicked()
-                                    {
-                                        actions.push(ModalAction::InstallNormalTemplate);
                                     }
 
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy,
-                                            egui::Button::new("Open Starter .docx"),
-                                        )
-                                        .clicked()
+                                    if self.word_normal_installed
+                                        || self.word_manifest_registered
+                                        || self.word_global_installed
                                     {
-                                        actions.push(ModalAction::OpenStarterDoc);
+                                        let has_legacy = self.word_normal_installed
+                                            || self.word_manifest_registered;
+                                        if has_legacy
+                                            && ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    egui::Button::new(
+                                                        "Remove All Word Integrations",
+                                                    ),
+                                                )
+                                                .on_hover_text(
+                                                    "Removes IterLit.dotm, Normal.dotm entry, and Office.js manifest registration cleanly (close Word first).",
+                                                )
+                                                .clicked()
+                                        {
+                                            actions.push(ModalAction::RemoveAllWordIntegrations);
+                                        }
                                     }
 
-                                    if ui
-                                        .add_enabled(
-                                            !self.busy,
-                                            egui::Button::new("Enable Existing .docx..."),
-                                        )
-                                        .clicked()
-                                        && let Some(path) = rfd::FileDialog::new()
-                                            .set_title("Select Word Manuscript (.docx)")
-                                            .add_filter("Word Document", &["docx"])
-                                            .pick_file()
+                                    if !self.word_startup_dir.is_empty()
+                                        && ui.button("Open Word Startup Folder").clicked()
                                     {
-                                        actions.push(ModalAction::EnableDocxFile(path));
-                                    }
-
-                                    if ui.button("Open Word Add-in Folder").clicked() {
-                                        let dir = self
-                                            .word_addin_dir
-                                            .clone()
-                                            .unwrap_or_else(|| PathBuf::from("word_addin"));
-                                        actions.push(ModalAction::OpenPath(dir));
+                                        actions.push(ModalAction::OpenPath(PathBuf::from(
+                                            &self.word_startup_dir,
+                                        )));
                                     }
                                 });
+
+                                ui.add_space(4.0);
+                                ui.collapsing(
+                                    "Optional: Word Web Add-in (Taskpane / Word Online)",
+                                    |ui| {
+                                        ui.label(
+                                            RichText::new("Alternative browser-based side panel for Word Online or local Office.js testing. Uses the exact same .docx citation format as the Global Plugin.")
+                                                .size(11.0)
+                                                .color(muted),
+                                        );
+
+                                        ui.horizontal_wrapped(|ui| {
+                                            for (label, ok) in [
+                                                ("HTTPS Bridge", self.word_https_running),
+                                                ("Cert Trusted", self.word_cert_trusted),
+                                                ("Word Registered", self.word_manifest_registered),
+                                                ("Normal.dotm", self.word_normal_installed),
+                                            ] {
+                                                paint_dot(
+                                                    ui,
+                                                    if ok { ok_col } else { off_col },
+                                                    4.0,
+                                                );
+                                                ui.label(
+                                                    RichText::new(label)
+                                                        .size(11.0)
+                                                        .color(if ok { ok_col } else { muted }),
+                                                );
+                                                ui.add_space(5.0);
+                                            }
+                                        });
+
+                                        ui.add_space(2.0);
+                                        ui.horizontal_wrapped(|ui| {
+                                            let setup_label = if word_all_ready
+                                                && self.word_normal_installed
+                                            {
+                                                "Re-run Web Add-in Setup"
+                                            } else {
+                                                "Set Up Web Add-in"
+                                            };
+                                            if ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    egui::Button::new(setup_label),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(ModalAction::RunOneClickWordSetup);
+                                            }
+
+                                            if self.word_normal_installed {
+                                                if ui
+                                                    .add_enabled(
+                                                        !self.busy,
+                                                        egui::Button::new("Remove from Normal.dotm"),
+                                                    )
+                                                    .clicked()
+                                                {
+                                                    actions.push(ModalAction::RemoveNormalTemplate);
+                                                }
+                                            } else if ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    egui::Button::new("Install in Normal.dotm"),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(ModalAction::InstallNormalTemplate);
+                                            }
+
+                                            if ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    egui::Button::new("Open Starter .docx"),
+                                                )
+                                                .clicked()
+                                            {
+                                                actions.push(ModalAction::OpenStarterDoc);
+                                            }
+
+                                            if ui
+                                                .add_enabled(
+                                                    !self.busy,
+                                                    egui::Button::new("Enable Existing .docx..."),
+                                                )
+                                                .clicked()
+                                                && let Some(path) = rfd::FileDialog::new()
+                                                    .set_title("Select Word Manuscript (.docx)")
+                                                    .add_filter("Word Document", &["docx"])
+                                                    .pick_file()
+                                            {
+                                                actions.push(ModalAction::EnableDocxFile(path));
+                                            }
+
+                                            if ui.button("Open Word Add-in Folder").clicked() {
+                                                let dir = self
+                                                    .word_addin_dir
+                                                    .clone()
+                                                    .unwrap_or_else(|| PathBuf::from("word_addin"));
+                                                actions.push(ModalAction::OpenPath(dir));
+                                            }
+                                        });
+                                    },
+                                );
                             },
                         );
                     });
@@ -859,6 +1149,7 @@ impl ImportModalState {
         self.open = true;
     }
 
+    #[allow(dead_code)]
     pub fn set_status(&mut self, is_error: bool, message: impl Into<String>) {
         self.status_message = Some((is_error, message.into()));
     }
@@ -1248,6 +1539,7 @@ impl DuplicatesModalState {
         self.loading = false;
     }
 
+    #[allow(dead_code)]
     pub fn set_status(&mut self, is_error: bool, message: impl Into<String>) {
         self.status_message = Some((is_error, message.into()));
     }
@@ -2062,6 +2354,780 @@ fn color_swatch_dot(ui: &mut Ui, color: Color32, selected: bool, diameter: f32) 
     resp
 }
 
+/* ==================== 5. MICROSOFT WORD QUICK CITE & STYLE PICKER MODAL ==================== */
+
+/// Native Zotero-style Quick Cite & Citation Style picker opened when a user clicks
+/// "Add / Edit Citation" or "Citation Style" on Microsoft Word's global IterLit ribbon tab.
+#[derive(Debug, Clone)]
+pub struct WordCiteModalState {
+    pub open: bool,
+    pub session_id: String,
+    pub mode: WordPickerMode,
+    pub style_id: String,
+    pub active_cluster_id: Option<String>,
+    pub items: Vec<WordCitationItem>,
+    pub cited_order: Vec<String>,
+    pub search_query: String,
+    pub collection_filter: String, // "" = all, "__cited__" = cited in doc, else collection_id
+    pub show_item_options: bool,
+    pub just_opened: bool,
+}
+
+impl Default for WordCiteModalState {
+    fn default() -> Self {
+        Self {
+            open: false,
+            session_id: String::new(),
+            mode: WordPickerMode::Cite,
+            style_id: "nature".to_string(),
+            active_cluster_id: None,
+            items: Vec::new(),
+            cited_order: Vec::new(),
+            search_query: String::new(),
+            collection_filter: String::new(),
+            show_item_options: false,
+            just_opened: false,
+        }
+    }
+}
+
+impl WordCiteModalState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn open_for_request(&mut self, req: WordPickerRequest) {
+        self.open = true;
+        self.session_id = req.session_id;
+        self.mode = req.mode;
+        self.style_id = if req.style_id.trim().is_empty() {
+            "nature".to_string()
+        } else {
+            req.style_id
+        };
+        self.active_cluster_id = req.active_cluster_id;
+        self.show_item_options = req.initial_items.iter().any(|it| {
+            !it.prefix.is_empty()
+                || !it.suffix.is_empty()
+                || !it.locator.is_empty()
+                || it.suppress_author
+        });
+        self.items = req.initial_items;
+        self.cited_order = req.cited_paper_ids;
+        self.search_query.clear();
+        self.collection_filter.clear();
+        self.just_opened = true;
+    }
+
+    fn toggle_paper(&mut self, paper_id: &str) {
+        if let Some(pos) = self.items.iter().position(|it| it.paper_id == paper_id) {
+            self.items.remove(pos);
+        } else {
+            self.items.push(WordCitationItem {
+                paper_id: paper_id.to_string(),
+                ..Default::default()
+            });
+        }
+    }
+
+    pub fn show(
+        &mut self,
+        ctx: &Context,
+        papers: &[PaperSummary],
+        collections: &[CollectionItem],
+    ) -> Vec<ModalAction> {
+        let mut actions = Vec::new();
+        if !self.open {
+            return actions;
+        }
+
+        let dark = ctx.global_style().visuals.dark_mode;
+        let accent = accent_indigo(dark);
+        let muted = muted_color(dark);
+        let ok_col = Color32::from_rgb(16, 185, 129);
+        let styles = list_styles();
+
+        // Keyboard shortcuts: Esc cancels cleanly; Ctrl+Enter commits immediately
+        let esc_pressed = ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
+        let ctrl_enter = ctx.input_mut(|i| i.consume_key(Modifiers::COMMAND, Key::Enter));
+        if esc_pressed {
+            let sid = std::mem::take(&mut self.session_id);
+            self.open = false;
+            if !sid.is_empty() {
+                actions.push(ModalAction::CancelWordPicker { session_id: sid });
+            }
+            return actions;
+        }
+
+        let viewport_h = ctx.content_rect().height().max(500.0);
+        let modal_w = match self.mode {
+            WordPickerMode::Style => (ctx.content_rect().width() - 60.0).clamp(480.0, 620.0),
+            WordPickerMode::Cite => (ctx.content_rect().width() - 60.0).clamp(560.0, 720.0),
+        };
+
+        let mut commit_cite = false;
+        let mut commit_style = false;
+        let mut cancel_now = false;
+
+        let modal_resp = Modal::new(Id::new("lit_word_cite_modal"))
+            .backdrop_color(Color32::from_black_alpha(135))
+            .frame(modal_card_frame(dark))
+            .show(ctx, |ui| {
+                ui.set_width(modal_w);
+
+                // ---- Header ----
+                ui.horizontal(|ui| {
+                    let heading = match self.mode {
+                        WordPickerMode::Style => "Word Citation Style",
+                        WordPickerMode::Cite if self.active_cluster_id.is_some() => {
+                            "Edit Citation in Microsoft Word"
+                        }
+                        WordPickerMode::Cite => "Insert Citation into Microsoft Word",
+                    };
+                    ui.label(RichText::new(heading).size(15.5).strong());
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if icons::close_x_button(ui, 24.0, "Cancel (Esc)").clicked() {
+                            cancel_now = true;
+                        }
+                        if self.mode == WordPickerMode::Cite {
+                            let cur_style_name = styles
+                                .iter()
+                                .find(|s| s.id == self.style_id)
+                                .map(|s| s.name.as_str())
+                                .unwrap_or("Nature");
+                            ComboBox::from_id_salt("word_cite_style_combo")
+                                .selected_text(RichText::new(cur_style_name).size(11.5))
+                                .width(175.0)
+                                .show_ui(ui, |ui| {
+                                    for st in &styles {
+                                        ui.selectable_value(
+                                            &mut self.style_id,
+                                            st.id.clone(),
+                                            format!("{} ({})", st.name, st.category),
+                                        );
+                                    }
+                                });
+                            ui.label(RichText::new("Style:").size(11.5).color(muted));
+                        }
+                    });
+                });
+                ui.separator();
+
+                match self.mode {
+                    WordPickerMode::Style => {
+                        ui.label(
+                            RichText::new("Choose a citation style — every citation and bibliography entry in your Word document will reformat instantly.")
+                                .size(11.5)
+                                .color(muted),
+                        );
+                        ui.add_space(4.0);
+
+                        ScrollArea::vertical()
+                            .id_salt("word_style_picker_scroll")
+                            .max_height((viewport_h * 0.62).max(260.0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 6.0;
+                                for st in &styles {
+                                    let selected = self.style_id == st.id;
+                                    let fill = if selected {
+                                        accent.gamma_multiply(if dark { 0.24 } else { 0.12 })
+                                    } else if dark {
+                                        Color32::from_rgb(24, 30, 44)
+                                    } else {
+                                        Color32::from_rgb(248, 250, 252)
+                                    };
+                                    let stroke = if selected {
+                                        Stroke::new(1.5, accent)
+                                    } else {
+                                        Stroke::new(
+                                            1.0,
+                                            if dark {
+                                                Color32::from_rgb(51, 65, 85)
+                                            } else {
+                                                Color32::from_rgb(226, 232, 240)
+                                            },
+                                        )
+                                    };
+                                    let resp = Frame::new()
+                                        .fill(fill)
+                                        .stroke(stroke)
+                                        .corner_radius(CornerRadius::same(7))
+                                        .inner_margin(Margin::symmetric(10, 7))
+                                        .show(ui, |ui| {
+                                            ui.set_width(ui.available_width());
+                                            ui.horizontal(|ui| {
+                                                ui.label(RichText::new(&st.name).strong().size(12.5));
+                                                ui.label(
+                                                    RichText::new(format!("· {}", st.category))
+                                                        .size(11.0)
+                                                        .color(muted),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        ui.label(
+                                                            RichText::new(&st.example_intext)
+                                                                .size(11.5)
+                                                                .color(accent),
+                                                        );
+                                                    },
+                                                );
+                                            });
+                                            ui.label(
+                                                RichText::new(&st.example_bib)
+                                                    .size(10.5)
+                                                    .color(muted),
+                                            );
+                                        })
+                                        .response
+                                        .interact(Sense::click());
+                                    if resp.clicked() {
+                                        self.style_id = st.id.clone();
+                                    }
+                                    if resp.double_clicked() {
+                                        self.style_id = st.id.clone();
+                                        commit_style = true;
+                                    }
+                                }
+                            });
+
+                        if ctrl_enter {
+                            commit_style = true;
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Double-click a style or press Ctrl+Enter to apply")
+                                    .size(11.0)
+                                    .color(muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let apply_btn = egui::Button::new(
+                                    RichText::new("Apply Style to Word")
+                                        .color(Color32::WHITE)
+                                        .strong(),
+                                )
+                                .fill(accent);
+                                if ui.add(apply_btn).clicked() {
+                                    commit_style = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    cancel_now = true;
+                                }
+                            });
+                        });
+                    }
+                    WordPickerMode::Cite => {
+                        let papers_by_id: HashMap<String, PaperSummary> = papers
+                            .iter()
+                            .filter(|p| !p.is_supplement)
+                            .map(|p| (p.paper_id.clone(), p.clone()))
+                            .collect();
+                        let cited_rank: HashMap<&str, usize> = self
+                            .cited_order
+                            .iter()
+                            .enumerate()
+                            .map(|(i, id)| (id.as_str(), i + 1))
+                            .collect();
+
+                        // ---- Selected Cluster Card ----
+                        let card_bg = if dark {
+                            Color32::from_rgb(24, 32, 48)
+                        } else {
+                            Color32::from_rgb(238, 242, 255)
+                        };
+                        let card_border = if dark {
+                            Color32::from_rgb(55, 65, 92)
+                        } else {
+                            Color32::from_rgb(199, 210, 254)
+                        };
+                        Frame::new()
+                            .fill(card_bg)
+                            .stroke(Stroke::new(1.0, card_border))
+                            .corner_radius(CornerRadius::same(7))
+                            .inner_margin(Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Selected for citation ({})",
+                                            self.items.len()
+                                        ))
+                                        .size(12.0)
+                                        .strong(),
+                                    );
+                                    if !self.items.is_empty() {
+                                        let preview = format_document_citations(
+                                            &papers_by_id,
+                                            &self.style_id,
+                                            &[WordCitationCluster {
+                                                cluster_id: "preview".to_string(),
+                                                items: self.items.clone(),
+                                            }],
+                                        );
+                                        if let Some(cl) = preview.clusters.first() {
+                                            ui.label(
+                                                RichText::new(format!("Preview: {}", cl.text))
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(accent),
+                                            );
+                                        }
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if !self.items.is_empty() {
+                                            if ui.small_button("Clear").clicked() {
+                                                self.items.clear();
+                                            }
+                                            let opt_lbl = if self.show_item_options {
+                                                "Hide prefix / pages"
+                                            } else {
+                                                "Prefix / pages"
+                                            };
+                                            if ui.small_button(opt_lbl).clicked() {
+                                                self.show_item_options = !self.show_item_options;
+                                            }
+                                        }
+                                    });
+                                });
+
+                                if self.items.is_empty() {
+                                    ui.label(
+                                        RichText::new("Click papers below to build a single or multi-paper citation (double-click to insert immediately).")
+                                            .size(11.0)
+                                            .color(muted),
+                                    );
+                                } else {
+                                    let mut move_up: Option<usize> = None;
+                                    let mut move_dn: Option<usize> = None;
+                                    let mut remove_idx: Option<usize> = None;
+                                    let total_items = self.items.len();
+
+                                    for (idx, item) in self.items.iter_mut().enumerate() {
+                                        let label = if let Some(p) = papers_by_id.get(&item.paper_id)
+                                        {
+                                            let yr = p
+                                                .year
+                                                .map(|y| y.to_string())
+                                                .unwrap_or_else(|| "n.d.".into());
+                                            format!(
+                                                "{}, {} — {}",
+                                                short_authors_display(p),
+                                                yr,
+                                                truncate_chars(&p.title, 62)
+                                            )
+                                        } else {
+                                            item.paper_id.clone()
+                                        };
+                                        ui.horizontal(|ui| {
+                                            ui.label(RichText::new(label).size(11.5).strong());
+                                            ui.with_layout(
+                                                Layout::right_to_left(Align::Center),
+                                                |ui| {
+                                                    if ui.small_button("×").clicked() {
+                                                        remove_idx = Some(idx);
+                                                    }
+                                                    if idx + 1 < total_items
+                                                        && ui.small_button("↓").clicked()
+                                                    {
+                                                        move_dn = Some(idx);
+                                                    }
+                                                    if idx > 0 && ui.small_button("↑").clicked() {
+                                                        move_up = Some(idx);
+                                                    }
+                                                },
+                                            );
+                                        });
+
+                                        if self.show_item_options {
+                                            ui.horizontal_wrapped(|ui| {
+                                                ui.add(
+                                                    TextEdit::singleline(&mut item.prefix)
+                                                        .hint_text("Prefix (e.g. see)")
+                                                        .desired_width(115.0),
+                                                );
+                                                ui.add(
+                                                    TextEdit::singleline(&mut item.locator)
+                                                        .hint_text("Pages / Fig.")
+                                                        .desired_width(105.0),
+                                                );
+                                                ui.add(
+                                                    TextEdit::singleline(&mut item.suffix)
+                                                        .hint_text("Suffix")
+                                                        .desired_width(115.0),
+                                                );
+                                                ui.checkbox(
+                                                    &mut item.suppress_author,
+                                                    "Suppress author",
+                                                );
+                                            });
+                                        }
+                                    }
+
+                                    if let Some(i) = remove_idx {
+                                        self.items.remove(i);
+                                    } else if let Some(i) = move_up
+                                        && i > 0
+                                    {
+                                        self.items.swap(i - 1, i);
+                                    } else if let Some(i) = move_dn
+                                        && i + 1 < self.items.len()
+                                    {
+                                        self.items.swap(i, i + 1);
+                                    }
+                                }
+                            });
+
+                        ui.add_space(6.0);
+
+                        // ---- Search & Filter Row ----
+                        ui.horizontal(|ui| {
+                            let search_w = (ui.available_width() - 210.0).max(200.0);
+                            let search_resp = ui.add(
+                                TextEdit::singleline(&mut self.search_query)
+                                    .hint_text("Search title, authors, year, journal, DOI, tags...")
+                                    .desired_width(search_w),
+                            );
+                            if self.just_opened {
+                                search_resp.request_focus();
+                                self.just_opened = false;
+                            }
+
+                            let cur_filter_lbl = if self.collection_filter.is_empty() {
+                                "All Library".to_string()
+                            } else if self.collection_filter == "__cited__" {
+                                format!("Cited in Doc ({})", self.cited_order.len())
+                            } else {
+                                collections
+                                    .iter()
+                                    .find(|c| c.id == self.collection_filter)
+                                    .map(|c| c.name.clone())
+                                    .unwrap_or_else(|| "Collection".to_string())
+                            };
+                            ComboBox::from_id_salt("word_cite_filter_combo")
+                                .selected_text(RichText::new(cur_filter_lbl).size(11.5))
+                                .width(195.0)
+                                .show_ui(ui, |ui| {
+                                    ui.selectable_value(
+                                        &mut self.collection_filter,
+                                        String::new(),
+                                        "All Library",
+                                    );
+                                    ui.selectable_value(
+                                        &mut self.collection_filter,
+                                        "__cited__".to_string(),
+                                        format!("Cited in Doc ({})", self.cited_order.len()),
+                                    );
+                                    for c in collections {
+                                        ui.selectable_value(
+                                            &mut self.collection_filter,
+                                            c.id.clone(),
+                                            &c.name,
+                                        );
+                                    }
+                                });
+                        });
+
+                        ui.add_space(4.0);
+
+                        // ---- Filtered Library Paper List ----
+                        let q_tokens: Vec<String> = self
+                            .search_query
+                            .split_whitespace()
+                            .map(|s| s.to_ascii_lowercase())
+                            .collect();
+                        let mut filtered: Vec<&PaperSummary> = papers
+                            .iter()
+                            .filter(|p| !p.is_supplement)
+                            .filter(|p| {
+                                if self.collection_filter == "__cited__" {
+                                    if !cited_rank.contains_key(p.paper_id.as_str()) {
+                                        return false;
+                                    }
+                                } else if !self.collection_filter.is_empty()
+                                    && !p.collection_ids.iter().any(|c| c == &self.collection_filter)
+                                {
+                                    return false;
+                                }
+                                if q_tokens.is_empty() {
+                                    return true;
+                                }
+                                let hay = format!(
+                                    "{} {} {} {} {} {}",
+                                    p.title,
+                                    p.authors,
+                                    p.journal,
+                                    p.year.map(|y| y.to_string()).unwrap_or_default(),
+                                    p.doi.as_deref().unwrap_or(""),
+                                    p.tags.join(" ")
+                                )
+                                .to_ascii_lowercase();
+                                q_tokens.iter().all(|tok| hay.contains(tok))
+                            })
+                            .collect();
+
+                        filtered.sort_by(|a, b| {
+                            let ra = cited_rank.get(a.paper_id.as_str()).copied();
+                            let rb = cited_rank.get(b.paper_id.as_str()).copied();
+                            if self.collection_filter == "__cited__" {
+                                ra.cmp(&rb)
+                            } else {
+                                b.year
+                                    .unwrap_or(0)
+                                    .cmp(&a.year.unwrap_or(0))
+                                    .then_with(|| {
+                                        a.title
+                                            .to_ascii_lowercase()
+                                            .cmp(&b.title.to_ascii_lowercase())
+                                    })
+                            }
+                        });
+
+                        let mut toggle_pid: Option<String> = None;
+                        let mut quick_insert_pid: Option<String> = None;
+
+                        ScrollArea::vertical()
+                            .id_salt("word_cite_papers_scroll")
+                            .max_height((viewport_h * 0.44).max(210.0))
+                            .show(ui, |ui| {
+                                ui.spacing_mut().item_spacing.y = 4.0;
+                                if filtered.is_empty() {
+                                    ui.add_space(16.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new("No matching papers in your library.")
+                                                .size(12.0)
+                                                .color(muted),
+                                        );
+                                    });
+                                } else {
+                                    for p in filtered.iter().take(250) {
+                                        let is_sel = self
+                                            .items
+                                            .iter()
+                                            .any(|it| it.paper_id == p.paper_id);
+                                        let fill = if is_sel {
+                                            accent.gamma_multiply(if dark { 0.22 } else { 0.11 })
+                                        } else if dark {
+                                            Color32::from_rgb(24, 30, 44)
+                                        } else {
+                                            Color32::from_rgb(248, 250, 252)
+                                        };
+                                        let stroke = if is_sel {
+                                            Stroke::new(1.2, accent)
+                                        } else {
+                                            Stroke::new(
+                                                1.0,
+                                                if dark {
+                                                    Color32::from_rgb(45, 55, 72)
+                                                } else {
+                                                    Color32::from_rgb(226, 232, 240)
+                                                },
+                                            )
+                                        };
+
+                                        let resp = Frame::new()
+                                            .fill(fill)
+                                            .stroke(stroke)
+                                            .corner_radius(CornerRadius::same(6))
+                                            .inner_margin(Margin::symmetric(9, 6))
+                                            .show(ui, |ui| {
+                                                ui.set_width(ui.available_width());
+                                                ui.horizontal(|ui| {
+                                                    let title = if p.title.is_empty() {
+                                                        p.filename.as_str()
+                                                    } else {
+                                                        p.title.as_str()
+                                                    };
+                                                    ui.label(
+                                                        RichText::new(truncate_chars(title, 82))
+                                                            .size(12.0)
+                                                            .strong(),
+                                                    );
+                                                    ui.with_layout(
+                                                        Layout::right_to_left(Align::Center),
+                                                        |ui| {
+                                                            let badge_lbl = if is_sel {
+                                                                "Selected ✓"
+                                                            } else {
+                                                                "+ Add"
+                                                            };
+                                                            ui.label(
+                                                                RichText::new(badge_lbl)
+                                                                    .size(11.0)
+                                                                    .strong()
+                                                                    .color(if is_sel {
+                                                                        accent
+                                                                    } else {
+                                                                        muted
+                                                                    }),
+                                                            );
+                                                        },
+                                                    );
+                                                });
+                                                ui.horizontal(|ui| {
+                                                    if let Some(&rank) =
+                                                        cited_rank.get(p.paper_id.as_str())
+                                                    {
+                                                        Frame::new()
+                                                            .fill(ok_col.gamma_multiply(0.18))
+                                                            .corner_radius(CornerRadius::same(4))
+                                                            .inner_margin(Margin::symmetric(5, 1))
+                                                            .show(ui, |ui| {
+                                                                ui.label(
+                                                                    RichText::new(format!(
+                                                                        "Cited #{rank}"
+                                                                    ))
+                                                                    .size(10.0)
+                                                                    .strong()
+                                                                    .color(ok_col),
+                                                                );
+                                                            });
+                                                    }
+                                                    let yr = p
+                                                        .year
+                                                        .map(|y| y.to_string())
+                                                        .unwrap_or_default();
+                                                    let meta = [
+                                                        short_authors_display(p),
+                                                        yr,
+                                                        p.journal.clone(),
+                                                    ]
+                                                    .into_iter()
+                                                    .filter(|s| !s.is_empty())
+                                                    .collect::<Vec<_>>()
+                                                    .join(" · ");
+                                                    ui.label(
+                                                        RichText::new(truncate_chars(&meta, 88))
+                                                            .size(11.0)
+                                                            .color(muted),
+                                                    );
+                                                });
+                                            })
+                                            .response
+                                            .interact(Sense::click());
+
+                                        if resp.double_clicked() {
+                                            quick_insert_pid = Some(p.paper_id.clone());
+                                        } else if resp.clicked() {
+                                            toggle_pid = Some(p.paper_id.clone());
+                                        }
+                                    }
+                                }
+                            });
+
+                        if let Some(pid) = quick_insert_pid {
+                            if !self.items.iter().any(|it| it.paper_id == pid) {
+                                self.items.push(WordCitationItem {
+                                    paper_id: pid,
+                                    ..Default::default()
+                                });
+                            }
+                            commit_cite = true;
+                        } else if let Some(pid) = toggle_pid {
+                            self.toggle_paper(&pid);
+                        }
+
+                        if ctrl_enter
+                            && (!self.items.is_empty() || self.active_cluster_id.is_some())
+                        {
+                            commit_cite = true;
+                        }
+
+                        ui.add_space(6.0);
+                        ui.separator();
+                        ui.add_space(4.0);
+
+                        // ---- Footer ----
+                        let is_editing = self.active_cluster_id.is_some();
+                        let can_submit = !self.items.is_empty() || is_editing;
+                        let submit_label = if is_editing && self.items.is_empty() {
+                            "Remove Citation from Word"
+                        } else if is_editing {
+                            "Update Citation in Word"
+                        } else if self.items.len() > 1 {
+                            "Insert Citations into Word"
+                        } else {
+                            "Insert Citation into Word"
+                        };
+
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Ctrl+Enter to insert · Esc to cancel")
+                                    .size(11.0)
+                                    .color(muted),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let fill = if is_editing && self.items.is_empty() {
+                                    Color32::from_rgb(220, 38, 38)
+                                } else {
+                                    accent
+                                };
+                                let btn = egui::Button::new(
+                                    RichText::new(submit_label).color(Color32::WHITE).strong(),
+                                )
+                                .fill(fill);
+                                if ui.add_enabled(can_submit, btn).clicked() {
+                                    commit_cite = true;
+                                }
+                                if ui.button("Cancel").clicked() {
+                                    cancel_now = true;
+                                }
+                            });
+                        });
+                    }
+                }
+            });
+
+        if modal_resp.should_close() {
+            cancel_now = true;
+        }
+
+        if commit_cite {
+            let sid = std::mem::take(&mut self.session_id);
+            let style_id = self.style_id.clone();
+            let items = std::mem::take(&mut self.items);
+            self.open = false;
+            actions.push(ModalAction::ResolveWordCite {
+                session_id: sid,
+                style_id,
+                items,
+            });
+        } else if commit_style {
+            let sid = std::mem::take(&mut self.session_id);
+            let style_id = self.style_id.clone();
+            self.open = false;
+            actions.push(ModalAction::ResolveWordStyle {
+                session_id: sid,
+                style_id,
+            });
+        } else if cancel_now {
+            let sid = std::mem::take(&mut self.session_id);
+            self.open = false;
+            if !sid.is_empty() {
+                actions.push(ModalAction::CancelWordPicker { session_id: sid });
+            }
+        }
+
+        actions
+    }
+}
+
+fn truncate_chars(s: &str, max_chars: usize) -> String {
+    if s.chars().count() <= max_chars {
+        s.to_string()
+    } else {
+        let mut out: String = s.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
 fn format_bytes(bytes: u64) -> String {
     if bytes >= 1024 * 1024 {
         format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
@@ -2235,5 +3301,57 @@ mod tests {
         out.textures_delta.clear();
         assert!(!out.shapes.is_empty());
         assert!(emitted.is_empty());
+    }
+
+    #[test]
+    fn word_cite_modal_renders_cite_and_style_modes_headless() {
+        let papers = vec![PaperSummary {
+            paper_id: "p_qiu".to_string(),
+            title: "A single-cell time-lapse of mouse prenatal development".to_string(),
+            authors: "Chengxiang Qiu; Jay Shendure".to_string(),
+            journal: "Nature".to_string(),
+            year: Some(2024),
+            ..Default::default()
+        }];
+
+        let mut st = WordCiteModalState::new();
+        st.open_for_request(WordPickerRequest {
+            session_id: "sess_1".to_string(),
+            mode: WordPickerMode::Cite,
+            style_id: "nature".to_string(),
+            active_cluster_id: None,
+            initial_items: vec![WordCitationItem {
+                paper_id: "p_qiu".to_string(),
+                ..Default::default()
+            }],
+            cited_paper_ids: vec!["p_qiu".to_string()],
+        });
+
+        let ctx = Context::default();
+        crate::theme::apply_theme(&ctx, false);
+        let mut raw = egui::RawInput::default();
+        raw.screen_rect = Some(egui::Rect::from_min_size(
+            egui::Pos2::ZERO,
+            Vec2::new(1200.0, 800.0),
+        ));
+        let mut out = ctx.run_ui(raw.clone(), |ui| {
+            let _ = st.show(ui.ctx(), &papers, &[]);
+        });
+        out.textures_delta.clear();
+        assert!(!out.shapes.is_empty());
+
+        st.open_for_request(WordPickerRequest {
+            session_id: "sess_2".to_string(),
+            mode: WordPickerMode::Style,
+            style_id: "apa".to_string(),
+            active_cluster_id: None,
+            initial_items: Vec::new(),
+            cited_paper_ids: Vec::new(),
+        });
+        let mut out2 = ctx.run_ui(raw, |ui| {
+            let _ = st.show(ui.ctx(), &papers, &[]);
+        });
+        out2.textures_delta.clear();
+        assert!(!out2.shapes.is_empty());
     }
 }

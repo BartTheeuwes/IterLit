@@ -52,6 +52,7 @@ pub enum HoverTarget {
         acronym: AcronymEntry,
         anchor_pos: Pos2,
         anchor_rect: Rect,
+        #[allow(dead_code)]
         page_rect: Rect,
     },
     Citation {
@@ -59,6 +60,7 @@ pub enum HoverTarget {
         entries: Vec<CitationEntry>,
         anchor_pos: Pos2,
         anchor_rect: Rect,
+        #[allow(dead_code)]
         page_rect: Rect,
     },
 }
@@ -88,6 +90,7 @@ impl HoverTarget {
         matches!(self, Self::Acronym { .. })
     }
 
+    #[allow(dead_code)]
     pub fn is_figure_or_panel(&self) -> bool {
         matches!(self, Self::Mention { .. } | Self::Panel { .. })
     }

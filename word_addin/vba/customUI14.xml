@@ -1,0 +1,50 @@
+<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
+<customUI xmlns="http://schemas.microsoft.com/office/2009/07/customui">
+  <ribbon>
+    <tabs>
+      <tab id="iterlitTab" label="IterLit" insertAfterMso="TabReferences">
+        <group id="iterlitCiteGroup" label="Citations">
+          <button
+            id="iterlitAddEditBtn"
+            label="Add / Edit Citation"
+            size="large"
+            image="iterlit32"
+            supertip="Insert a new citation at the cursor, or edit the citation your cursor is currently inside."
+            onAction="IterLitCite.IterLit_AddEditCitation" />
+          <button
+            id="iterlitBibBtn"
+            label="Insert / Update Bibliography"
+            size="large"
+            imageMso="BibliographyInsert"
+            supertip="Insert a formatted reference list at the cursor, or update the existing IterLit bibliography."
+            onAction="IterLitCite.IterLit_InsertBibliography" />
+        </group>
+        <group id="iterlitDocGroup" label="Document">
+          <button
+            id="iterlitRefreshBtn"
+            label="Refresh Citations"
+            size="large"
+            imageMso="Refresh"
+            supertip="Re-number and re-format every IterLit citation and bibliography entry in this document."
+            onAction="IterLitCite.IterLit_RefreshDocument" />
+          <button
+            id="iterlitStyleBtn"
+            label="Citation Style"
+            size="large"
+            imageMso="BibliographyStyle"
+            supertip="Switch between Nature, Cell, Science, PNAS, Development, eLife, PLOS, APA 7th, Vancouver, Harvard, and IEEE."
+            onAction="IterLitCite.IterLit_ChangeStyle" />
+          <separator id="iterlitSep1" />
+          <button
+            id="iterlitOpenAppBtn"
+            label="Open IterLit"
+            size="large"
+            image="iterlit32"
+            supertip="Bring the IterLit desktop library window to the front."
+            onAction="IterLitCite.IterLit_OpenApp" />
+        </group>
+      </tab>
+    </tabs>
+  </ribbon>
+</customUI>
+

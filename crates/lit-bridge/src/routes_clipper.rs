@@ -978,6 +978,7 @@ mod tests {
             https_running: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             http_port: 8000,
             https_port: 8443,
+            word_vba_sessions: Arc::new(crate::WordVbaSessionStore::new()),
         });
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")

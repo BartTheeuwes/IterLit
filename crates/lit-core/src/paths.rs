@@ -130,8 +130,10 @@ impl RuntimePaths {
         let bundled_models = root_dir.join("data").join("models");
         let models_dir = env_nonempty("ITERLIT_MODELS_DIR", "LITREADER_MODELS_DIR").unwrap_or_else(
             || {
+                let has_primary =
+                    |dir: &Path| dir.join("figpanel_yolov12").join("v4.onnx").is_file();
                 let user_models = data_dir.join("models");
-                if user_models.is_dir() || !bundled_models.is_dir() {
+                if has_primary(&user_models) || !has_primary(&bundled_models) {
                     user_models
                 } else {
                     bundled_models
@@ -191,7 +193,9 @@ impl RuntimePaths {
     pub fn ensure_dirs(&self) -> Result<()> {
         fs::create_dir_all(&self.data_dir)?;
         fs::create_dir_all(&self.pdfs_dir)?;
-        fs::create_dir_all(&self.models_dir)?;
+        if !self.models_dir.is_dir() {
+            fs::create_dir_all(&self.models_dir)?;
+        }
         fs::create_dir_all(&self.certs_dir)?;
         Ok(())
     }

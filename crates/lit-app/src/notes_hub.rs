@@ -62,6 +62,7 @@ pub enum NotesHubAction {
     /// Emitted after exporting a Markdown digest via `rfd::FileDialog` (carries saved file path).
     ExportMarkdown(String),
     /// Emitted after copying a Markdown digest via `arboard` (carries the rendered Markdown text).
+    #[allow(dead_code)]
     CopyMarkdown(String),
     Refresh,
 }

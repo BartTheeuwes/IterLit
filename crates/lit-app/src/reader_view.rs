@@ -64,9 +64,12 @@ pub enum ReaderToolMode {
 #[derive(Debug, Clone)]
 pub enum ReaderAction {
     BackToLibrary,
+    #[allow(dead_code)]
     SelectTab(String),
+    #[allow(dead_code)]
     CloseTab(String),
     OpenPaper(String),
+    #[allow(dead_code)]
     OpenPaperInBackground(String),
     SetSplitPaper(Option<String>),
     CreateAnnotation {
@@ -124,6 +127,7 @@ pub enum ReaderAction {
     DismissPublishedAlert(String),
     UpgradePreprintToPublished(String),
     AddCitationToLibrary {
+        #[allow(dead_code)]
         source_paper_id: String,
         entry: CitationEntry,
     },
@@ -212,6 +216,7 @@ impl TextureCache {
         }
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn page_count(&self) -> usize {
         self.pages.len()
     }
@@ -880,6 +885,7 @@ pub struct ReaderContext<'a> {
     pub papers: &'a [PaperSummary],
     pub paper_paths: &'a HashMap<String, PathBuf>,
     pub collections: &'a [CollectionItem],
+    #[allow(dead_code)]
     pub open_tab_ids: &'a [String],
     pub active_paper_id: Option<&'a str>,
     pub tabs: &'a mut HashMap<String, ReaderTabState>,
@@ -3487,6 +3493,32 @@ pub fn show_reader_view(
 // SINGLE PDF VIEWPORT PANE (GPU CANVAS + ZOOM + SELECTION + SEARCH + HOVER + POPOVERS)
 // =================================================================================================
 
+/// Return the pointer position inside `viewport_rect` ONLY when the PDF pane is not occluded by
+/// a floating overlay (`HoverCard`, modal, popup, find bar, etc.).
+fn pointer_in_unoccluded_pdf_viewport(
+    ctx: &egui::Context,
+    pane_layer_id: egui::LayerId,
+    viewport_rect: Rect,
+    panel_editor_open: bool,
+    active_hover_card_rect: Option<Rect>,
+    hover_pointer_inside_card: bool,
+) -> Option<Pos2> {
+    if panel_editor_open || hover_pointer_inside_card {
+        return None;
+    }
+    let ppos = ctx.input(|i| i.pointer.hover_pos())?;
+    if !viewport_rect.contains(ppos) {
+        return None;
+    }
+    if active_hover_card_rect.is_some_and(|r| r.expand(4.0).contains(ppos)) {
+        return None;
+    }
+    if ctx.layer_id_at(ppos).is_some_and(|top| top != pane_layer_id) {
+        return None;
+    }
+    Some(ppos)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_pdf_pane(
     ui: &mut Ui,
@@ -3576,6 +3608,10 @@ fn render_pdf_pane(
         } else if now >= close_at {
             tab.hover_close_at = None;
             tab.hover_target = None;
+            tab.hover_pointer_inside_card = false;
+            if is_primary {
+                view_state.hover_card.clear_active();
+            }
         } else {
             ctx.request_repaint_after(Duration::from_millis(30));
         }
@@ -3590,14 +3626,24 @@ fn render_pdf_pane(
         }
     }
 
-    // Smooth Ctrl+Wheel / Pinch cursor-anchored zoom (exact page-relative anchor + smooth easing!)
+    // Smooth Ctrl+Wheel / Pinch cursor-anchored zoom (exact page-relative anchor + smooth easing!).
+    // Guard against floating overlays (HoverCard, modals, popups) so touchpad pinch-zooming a figure
+    // inside a HoverCard never leaks through and zooms the underlying PDF pane at the same time.
     let scroll_bar_w_early = ui.spacing().scroll.allocated_width();
     let avail_inner_w_early = (viewport_rect.width() - scroll_bar_w_early - 2.0).max(120.0);
-    let pointer_in_vp = ctx.input(|i| {
-        i.pointer
-            .hover_pos()
-            .filter(|p| viewport_rect.contains(*p))
-    });
+    let active_hover_card_rect = if view_state.panel_editor.is_none() {
+        view_state.hover_card.last_card_rect.as_ref().map(|(_, r)| *r)
+    } else {
+        None
+    };
+    let pointer_in_vp = pointer_in_unoccluded_pdf_viewport(
+        &ctx,
+        ui.layer_id(),
+        viewport_rect,
+        view_state.panel_editor.is_some(),
+        active_hover_card_rect,
+        is_primary && tab.hover_pointer_inside_card,
+    );
     let mut zooming_this_frame = false;
     if let Some(ppos) = pointer_in_vp {
         let (zoom_delta, ctrl_held, had_non_ctrl_scroll) = ctx.input_mut(|i| {
@@ -4061,6 +4107,7 @@ fn render_pdf_pane(
             tab.middle_scroll.autoscroll_anchor = None;
             autoscroll_just_cancelled = true;
         } else if view_state.panel_editor.is_none()
+            && pointer_in_vp.is_some()
             && pointer_latest.is_some_and(|p| viewport_rect.contains(p))
         {
             tab.middle_scroll.middle_press_pos = pointer_latest;
@@ -6723,5 +6770,104 @@ mod tests {
         let dark_img = TextureCache::rgba_to_paper_transparent_image(2, 1, &dark_rgba, true);
         assert_eq!(dark_img.pixels[0].a(), 0);
         assert!(dark_img.pixels[1].a() >= 240, "dark-mode ink must stay opaque above highlights");
+    }
+
+    #[test]
+    fn pinch_zoom_over_hover_card_does_not_zoom_underlying_pdf() {
+        let ctx = egui::Context::default();
+        let viewport = Rect::from_min_size(Pos2::ZERO, Vec2::new(1200.0, 800.0));
+        let card_pos = Pos2::new(360.0, 220.0);
+        let card_size = Vec2::new(340.0, 260.0);
+        let mut pane_layer = egui::LayerId::background();
+        let mut card_rect = Rect::from_min_size(card_pos, card_size);
+
+        // Run two layout frames (sizing pass + settled interactive pass, matching egui Area lifecycle)
+        for _ in 0..2 {
+            let mut frame = egui::RawInput {
+                screen_rect: Some(viewport),
+                ..Default::default()
+            };
+            frame
+                .events
+                .push(egui::Event::PointerMoved(Pos2::new(500.0, 340.0)));
+            let mut out = ctx.run_ui(frame, |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    pane_layer = ui.layer_id();
+                    ui.allocate_exact_size(ui.available_size(), Sense::hover());
+                });
+                let area = egui::Area::new(Id::new("litreader_hover_card"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(card_pos)
+                    .default_size(card_size)
+                    .show(ui.ctx(), |ui| {
+                        ui.allocate_exact_size(card_size, Sense::click_and_drag());
+                    });
+                card_rect = area.response.rect;
+            });
+            out.textures_delta.clear();
+        }
+
+        // Frame 2: pointer inside the HoverCard while pinching -> underlying PDF must NOT receive zoom
+        let mut pinch_inside = egui::RawInput {
+            screen_rect: Some(viewport),
+            ..Default::default()
+        };
+        pinch_inside
+            .events
+            .push(egui::Event::PointerMoved(card_rect.center()));
+        pinch_inside.events.push(egui::Event::Zoom(1.25));
+        let mut inside_result = None;
+        let mut out2 = ctx.run_ui(pinch_inside, |ui| {
+            inside_result = pointer_in_unoccluded_pdf_viewport(
+                ui.ctx(),
+                pane_layer,
+                viewport,
+                false,
+                Some(card_rect),
+                false,
+            );
+            // Even without `active_hover_card_rect` (e.g. split pane or modal), layer occlusion blocks it
+            assert!(
+                pointer_in_unoccluded_pdf_viewport(
+                    ui.ctx(),
+                    pane_layer,
+                    viewport,
+                    false,
+                    None,
+                    false,
+                )
+                .is_none(),
+                "egui foreground layer must occlude PDF zoom underneath"
+            );
+        });
+        out2.textures_delta.clear();
+        assert!(
+            inside_result.is_none(),
+            "pointer inside HoverCard must not pass pinch-zoom to underlying PDF"
+        );
+
+        // Frame 3: pointer on uncovered PDF area outside HoverCard -> PDF zoom is allowed
+        let uncovered_pt = Pos2::new(120.0, 120.0);
+        let mut pinch_outside = egui::RawInput {
+            screen_rect: Some(viewport),
+            ..Default::default()
+        };
+        pinch_outside
+            .events
+            .push(egui::Event::PointerMoved(uncovered_pt));
+        pinch_outside.events.push(egui::Event::Zoom(1.25));
+        let mut outside_result = None;
+        let mut out3 = ctx.run_ui(pinch_outside, |ui| {
+            outside_result = pointer_in_unoccluded_pdf_viewport(
+                ui.ctx(),
+                pane_layer,
+                viewport,
+                false,
+                Some(card_rect),
+                false,
+            );
+        });
+        out3.textures_delta.clear();
+        assert_eq!(outside_result, Some(uncovered_pt));
     }
 }

@@ -16,10 +16,11 @@ permissions:
 
 env:
   ONNXRUNTIME_VERSION: "1.32.0"
+  MODELS_RELEASE_TAG: "models-v1"
 
 jobs:
   build-windows:
-    name: Build Windows x64 Portable + Extensions + Word Manifest
+    name: Build Windows x64 Installer + Portable + AI Models + Extensions
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -47,24 +48,49 @@ jobs:
           }
           Remove-Item pdfium.tgz -Force
 
-          # 2. ONNX Runtime (optional local figure/OCR inference DLLs)
+          # 2. ONNX Runtime (required for offline figure-panel detection & PP-OCRv4)
           $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v${{ env.ONNXRUNTIME_VERSION }}/onnxruntime-win-x64-${{ env.ONNXRUNTIME_VERSION }}.zip"
+          Invoke-WebRequest -Uri $ortUrl -OutFile ort.zip
+          Expand-Archive -Path ort.zip -DestinationPath ort_tmp -Force
+          Get-ChildItem -Path ort_tmp -Recurse -Filter "onnxruntime*.dll" | ForEach-Object {
+            Copy-Item $_.FullName -Destination "bin/$($_.Name)" -Force
+          }
+          Remove-Item ort.zip, ort_tmp -Recurse -Force
+
+      - name: Fetch Offline AI Panel Detection & OCR Models (${{ env.MODELS_RELEASE_TAG }})
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $modelsUrl = "https://github.com/${{ github.repository }}/releases/download/${{ env.MODELS_RELEASE_TAG }}/IterLit-AI-Models.zip"
+          Write-Host "Fetching offline AI panel models from $modelsUrl ..."
           try {
-            Invoke-WebRequest -Uri $ortUrl -OutFile ort.zip
-            Expand-Archive -Path ort.zip -DestinationPath ort_tmp -Force
-            Get-ChildItem -Path ort_tmp -Recurse -Filter "onnxruntime*.dll" | ForEach-Object {
-              Copy-Item $_.FullName -Destination "bin/$($_.Name)" -Force
-            }
-            Remove-Item ort.zip, ort_tmp -Recurse -Force
+            $headers = @{}
+            if ($env:GH_TOKEN) { $headers["Authorization"] = "Bearer $($env:GH_TOKEN)" }
+            Invoke-WebRequest -Uri $modelsUrl -Headers $headers -OutFile models.zip
+            Expand-Archive -Path models.zip -DestinationPath . -Force
+            Remove-Item models.zip -Force
+            Get-ChildItem -Path data\models -Recurse -Filter "*.onnx" | Select-Object FullName, Length | Format-Table -AutoSize
           } catch {
-            Write-Warning "Could not download ONNX Runtime DLLs (optional): $_"
+            Write-Warning "Could not fetch IterLit-AI-Models.zip from tag '${{ env.MODELS_RELEASE_TAG }}'. Upload dist/IterLit-AI-Models.zip to a '${{ env.MODELS_RELEASE_TAG }}' GitHub Release so installers bundle offline panel models automatically (in-app auto-download remains active as fallback). Error: $_"
           }
 
-      - name: Package Windows App, Browser Extensions & Hosted Word Manifest
+      - name: Ensure Inno Setup 6 is installed
         shell: pwsh
         run: |
+          $iscc = "C:\Program Files (x86)\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc) -and -not (Get-Command ISCC.exe -ErrorAction SilentlyContinue)) {
+            choco install innosetup -y --no-progress
+          }
+
+      - name: Package Windows Installer, All-in-One Portable ZIP, Extensions & Word Manifest
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag || github.ref_name }}"
+          $ver = ($tag -replace '^v', '')
+          if ($ver -notmatch '^\d+\.\d+\.\d+') { $ver = "0.1.0" }
           $pagesUrl = "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
-          python scripts/package_release.py --out-dir dist --skip-models --pages-url $pagesUrl
+          python scripts/package_release.py --out-dir dist --skip-models --require-installer --version $ver --pages-url $pagesUrl
 
       - name: Upload release artifacts
         uses: actions/upload-artifact@v4
@@ -90,11 +116,13 @@ jobs:
           generate_release_notes: true
           body: |
             ## Downloads
-            - **Windows Desktop App (Portable):** `IterLit-Windows-x64.zip` — unzip anywhere and run `iterlit.exe` (includes PDFium, Word Add-in, and Browser Extension).
+            - **Windows 1-Click Installer (Recommended):** `IterLit-Setup-x64.exe` — double-click to install with zero admin rights required. Includes **IterLit**, PDFium, ONNX Runtime, **all 4 offline AI figure-panel detection & OCR models**, the Global Word Plugin (`IterLit.dotm`), and the Browser Extension.
+            - **Windows Portable ZIP:** `IterLit-Windows-x64.zip` — unzip anywhere and run `iterlit.exe` (includes the exact same bundled AI panel models, PDFium, ONNX Runtime, Word Plugin, and Browser Extension).
             - **Chrome / Edge / Brave Web Clipper:** `iterlit-extension-chrome.zip` — unzip and load via `chrome://extensions` (or install from the store once published).
             - **Firefox Web Clipper:** `iterlit-extension-firefox.zip` — ready for Firefox Add-ons (AMO).
-            - **Microsoft Word Add-in:** Open **IterLit → Settings → Microsoft Word Add-in → Set Up Word Add-in (One-Click)**, or upload `manifest.production.xml` in Word for the Web.
+            - **Microsoft Word Plugin:** Open **IterLit → Settings → Microsoft Word Integration → Install Global Word Plugin** (works persistently across every document on Windows/macOS & university/work accounts — removable in 1 click). Optional Word Online manifest: `manifest.production.xml`.
           files: |
+            dist/IterLit-Setup-x64.exe
             dist/IterLit-Windows-x64.zip
             dist/iterlit-extension-chrome.zip
             dist/iterlit-extension-firefox.zip

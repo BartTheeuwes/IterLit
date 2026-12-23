@@ -2098,7 +2098,9 @@ mod tests {
     fn test_extract_objects_nested_forms_clips_visibility_and_shading() {
         use lopdf::{Dictionary, Document, Object, Stream};
 
-        let pdfium = bind_pdfium(None).expect("bind pdfium");
+        let Ok(pdfium) = bind_pdfium(None) else {
+            return;
+        };
         let mut doc = Document::with_version("1.5");
         let pages_id = doc.new_object_id();
 

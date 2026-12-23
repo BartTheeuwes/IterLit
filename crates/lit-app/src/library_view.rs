@@ -1,6 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::PathBuf;
-use std::time::Duration;
 
 use chrono::{Datelike, NaiveDate, NaiveDateTime, Timelike};
 use egui::{
@@ -4818,24 +4817,6 @@ pub fn compute_bulk_urls(
         }
     }
     urls
-}
-
-/// Opens multiple URLs in the user's default browser on a background thread with a short stagger
-/// so the OS/browser does not drop tabs.
-pub fn open_urls_staggered(urls: Vec<String>) {
-    if urls.is_empty() {
-        return;
-    }
-    std::thread::spawn(move || {
-        for (idx, url) in urls.into_iter().enumerate() {
-            if let Err(err) = open::that(&url) {
-                tracing::warn!("Failed to open webpage {}: {}", url, err);
-            }
-            if idx < 40 {
-                std::thread::sleep(Duration::from_millis(130));
-            }
-        }
-    });
 }
 
 /// Formats a paper's authors concisely as `"Surname, F. M.; Surname2, A.; Surname3, B.; …; Last2, Y.; Last1, Z."`.

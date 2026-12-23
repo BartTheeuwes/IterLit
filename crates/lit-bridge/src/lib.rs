@@ -13,19 +13,139 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::routing::{get, post};
 use futures_util::stream::{self, Stream, StreamExt};
 use lit_core::db::Database;
+use lit_core::models::WordCitationItem;
 use lit_core::paths::RuntimePaths;
 use lit_pdf::PdfEngine;
+use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::Duration;
-use tokio::sync::broadcast;
+use std::time::{Duration, Instant};
+use tokio::sync::{Notify, broadcast};
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::wrappers::errors::BroadcastStreamRecvError;
 use tower_http::cors::CorsLayer;
 use tower_http::services::ServeDir;
+
+/// Mode requested by the Global Word Plugin (`IterLit.dotm`) when opening an in-app picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum WordPickerMode {
+    Cite,
+    Style,
+}
+
+/// Request sent from the Global Word Plugin (`IterLit.dotm`) to open the native Quick Cite
+/// or Citation Style picker inside IterLit.
+#[derive(Debug, Clone)]
+pub struct WordPickerRequest {
+    pub session_id: String,
+    pub mode: WordPickerMode,
+    pub style_id: String,
+    pub active_cluster_id: Option<String>,
+    pub initial_items: Vec<WordCitationItem>,
+    pub cited_paper_ids: Vec<String>,
+}
+
+/// User's decision returned from the native Quick Cite / Style picker back to Word.
+#[derive(Debug, Clone)]
+pub enum WordPickerResolution {
+    InsertOrUpdate {
+        style_id: String,
+        items: Vec<WordCitationItem>,
+    },
+    ChangeStyle {
+        style_id: String,
+    },
+    Cancel,
+}
+
+/// Document metadata stored inside `.docx` CustomXMLPart (`urn:litreader:cite:v1`),
+/// byte-for-byte compatible with the Office.js `IterLit Cite` add-in.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WordDocMeta {
+    #[serde(default = "default_word_meta_version")]
+    pub version: u32,
+    #[serde(default = "default_word_style_id")]
+    pub style_id: String,
+    #[serde(default)]
+    pub clusters: BTreeMap<String, WordDocClusterMeta>,
+}
+
+impl Default for WordDocMeta {
+    fn default() -> Self {
+        Self {
+            version: default_word_meta_version(),
+            style_id: default_word_style_id(),
+            clusters: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_word_meta_version() -> u32 {
+    1
+}
+
+fn default_word_style_id() -> String {
+    "nature".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct WordDocClusterMeta {
+    #[serde(default)]
+    pub items: Vec<WordCitationItem>,
+}
+
+/// Active pending session between Microsoft Word (`IterLit.dotm`) and IterLit's Quick Cite UI.
+pub struct WordVbaSession {
+    pub mode: WordPickerMode,
+    pub active_cluster_id: Option<String>,
+    pub order: Vec<String>,
+    pub has_bib: bool,
+    pub doc_meta: WordDocMeta,
+    pub resolution: Option<WordPickerResolution>,
+    pub notify: Arc<Notify>,
+    pub created_at: Instant,
+}
+
+#[derive(Default)]
+pub struct WordVbaSessionStore {
+    pub sessions: Mutex<HashMap<String, WordVbaSession>>,
+}
+
+impl WordVbaSessionStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn insert_session(&self, session_id: String, session: WordVbaSession) {
+        let mut map = self.sessions.lock();
+        // Cancel any previous pending session so an older Word poll exits cleanly
+        for prev in map.values_mut() {
+            if prev.resolution.is_none() {
+                prev.resolution = Some(WordPickerResolution::Cancel);
+                prev.notify.notify_waiters();
+            }
+        }
+        // Prune sessions older than 15 minutes
+        let now = Instant::now();
+        map.retain(|_, s| now.duration_since(s.created_at) < Duration::from_secs(900));
+        map.insert(session_id, session);
+    }
+
+    pub fn resolve(&self, session_id: &str, resolution: WordPickerResolution) -> bool {
+        let mut map = self.sessions.lock();
+        if let Some(sess) = map.get_mut(session_id) {
+            sess.resolution = Some(resolution);
+            sess.notify.notify_waiters();
+            return true;
+        }
+        false
+    }
+}
 
 /// Events emitted by the embedded HTTP/HTTPS bridge to notify the native desktop UI
 /// (and connected SSE clients such as the Microsoft Word Add-in).
@@ -34,6 +154,7 @@ pub enum BridgeEvent {
     LibraryChanged { reason: String },
     OpenPaperInApp { paper_id: String },
     FocusAppWindow,
+    WordPickerRequested(WordPickerRequest),
 }
 
 /// Shared application state accessible from all embedded HTTP/HTTPS route handlers.
@@ -45,6 +166,7 @@ pub struct BridgeState {
     pub https_running: Arc<AtomicBool>,
     pub http_port: u16,
     pub https_port: u16,
+    pub word_vba_sessions: Arc<WordVbaSessionStore>,
 }
 
 /// Cloneable handle to trigger the embedded HTTPS listener from any background thread.
@@ -89,6 +211,15 @@ impl BridgeHandle {
     /// Start the localhost HTTPS listener immediately (e.g. right after one-click cert generation).
     pub fn start_https_now(&self) -> Result<bool> {
         self.https_starter().start_https_now()
+    }
+
+    /// Resolve a pending Quick Cite / Style Picker request triggered from `IterLit.dotm` in Word.
+    pub fn resolve_word_picker(
+        &self,
+        session_id: &str,
+        resolution: WordPickerResolution,
+    ) -> bool {
+        self.state.word_vba_sessions.resolve(session_id, resolution)
     }
 }
 
@@ -173,6 +304,7 @@ async fn api_events(
                 });
                 Some(Ok(Event::default().data(payload.to_string())))
             }
+            Ok(BridgeEvent::WordPickerRequested(_)) => None,
             Err(BroadcastStreamRecvError::Lagged(_)) => {
                 let rev = SSE_REVISION.load(Ordering::Relaxed);
                 let payload = json!({
@@ -276,6 +408,7 @@ pub fn start_embedded_bridge(
         https_running: Arc::new(AtomicBool::new(false)),
         http_port,
         https_port,
+        word_vba_sessions: Arc::new(WordVbaSessionStore::new()),
     });
 
     let rt_handle = if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -466,6 +599,7 @@ mod tests {
             https_running: Arc::new(AtomicBool::new(false)),
             http_port: 8000,
             https_port: 8443,
+            word_vba_sessions: Arc::new(WordVbaSessionStore::new()),
         });
         (tmp, state)
     }

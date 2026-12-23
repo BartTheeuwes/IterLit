@@ -731,6 +731,11 @@ fn extract_rec_charset(rec_session: &Session) -> Vec<String> {
 static OCR_CACHE: once_cell::sync::Lazy<Mutex<std::collections::HashMap<PathBuf, Arc<dyn PanelOcrEngine>>>> =
     once_cell::sync::Lazy::new(|| Mutex::new(std::collections::HashMap::new()));
 
+/// Clear cached PP-OCRv4 engines so newly downloaded or repaired ONNX OCR weights are picked up immediately.
+pub fn clear_ocr_cache() {
+    OCR_CACHE.lock().clear();
+}
+
 /// Load (and cache) PP-OCRv4 from `models_dir/ocr/{ch_PP-OCRv4_det_infer.onnx, ch_PP-OCRv4_rec_infer.onnx}`,
 /// falling back gracefully to `NoopOcrEngine` if models are absent or fail to initialize.
 pub fn load_default_ocr(models_dir: &Path) -> Arc<dyn PanelOcrEngine> {

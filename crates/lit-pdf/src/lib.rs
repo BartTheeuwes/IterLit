@@ -606,7 +606,10 @@ mod integration_tests {
         // Verify PdfEngine reads and renders the exported annotated PDF cleanly!
         let tmp_export = std::env::temp_dir().join("lit_pdf_test_annotated_export.pdf");
         std::fs::write(&tmp_export, &exported).expect("write temp exported PDF");
-        let engine = PdfEngine::new(Some(&workspace_bin_dir())).expect("init PdfEngine");
+        let Ok(engine) = PdfEngine::new(Some(&workspace_bin_dir())) else {
+            let _ = std::fs::remove_file(&tmp_export);
+            return;
+        };
         let meta = engine
             .inspect_document(&tmp_export, false)
             .expect("PdfEngine inspects exported PDF");

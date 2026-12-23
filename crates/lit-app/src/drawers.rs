@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, HashMap};
 
 use egui::{
-    Align, Color32, ComboBox, CornerRadius, CursorIcon, FontId, Frame, Grid, Key, Layout, Margin,
+    Align, Color32, ComboBox, CornerRadius, CursorIcon, FontId, Frame, Key, Layout, Margin,
     Panel, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, Vec2, pos2,
     vec2,
 };

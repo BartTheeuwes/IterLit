@@ -13,7 +13,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 pub const MANIFEST_ID: &str = "e7b4c2d1-9a68-4f13-b52e-84c9a1f73d06";
-pub const MANIFEST_VERSION: &str = "1.0.0.0";
+pub const MANIFEST_VERSION: &str = "1.0.1.0";
 
 pub const REL_TYPE_TASKPANES: &str =
     "http://schemas.microsoft.com/office/2011/relationships/webextensiontaskpanes";

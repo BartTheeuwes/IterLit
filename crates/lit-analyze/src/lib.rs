@@ -19,14 +19,14 @@ pub mod vlm_optional;
 
 pub use neural_panels::{
     LabelCandidate, NeuralModels, SubpanelProposal, attach_labels_to_proposals,
-    compute_reading_ranks, detect_vector_labels, get_neural_models, letterbox_640,
-    linear_sum_assignment, merge_subview_proposals, parse_single_panel_token,
+    clear_neural_models_cache, compute_reading_ranks, detect_vector_labels, get_neural_models,
+    letterbox_640, linear_sum_assignment, merge_subview_proposals, parse_single_panel_token,
     partition_panels_xycut, run_yolo_onnx, segment_figure_offline, segment_figure_panels_neural,
     select_best_label_set, trim_deep_nested_overlaps,
 };
 pub use ocr::{
-    NoopOcrEngine, OcrDetection, PanelOcrEngine, PpOcrOrtEngine, ensure_ort_env, find_ort_dylib,
-    load_default_ocr, ort_intra_threads,
+    NoopOcrEngine, OcrDetection, PanelOcrEngine, PpOcrOrtEngine, clear_ocr_cache, ensure_ort_env,
+    find_ort_dylib, load_default_ocr, ort_intra_threads,
 };
 pub use panel_verifier::{
     PhysicalLetter, VerificationReport, adjust_panel_header_bars, expand_clipped_panel_edges,

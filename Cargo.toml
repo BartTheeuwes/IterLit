@@ -11,8 +11,8 @@ members = [
 [workspace.package]
 version = "0.1.0"
 edition = "2024"
-license = "MIT"
-authors = ["IterLit Contributors"]
+license = "AGPL-3.0-only"
+authors = ["Bart Theeuwes"]
 
 [workspace.dependencies]
 # Internal workspace crates
