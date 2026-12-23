@@ -17,8 +17,10 @@ use std::time::{Duration, Instant};
 use egui::{
     Align, Color32, ComboBox, Context, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Margin,
     Modifiers, Pos2, Rect, RichText, ScrollArea, Sense, Stroke, TextEdit, Vec2, ViewportBuilder,
-    ViewportClass, ViewportCommand, ViewportId, WindowLevel, pos2, vec2,
+    ViewportClass, ViewportCommand, ViewportId, pos2, vec2,
 };
+#[cfg(not(target_os = "windows"))]
+use egui::WindowLevel;
 use lit_bridge::{WordDocSnapshot, WordPickerMode, WordPickerRequest, WordSidebarCommand};
 use lit_core::citation_styles::{
     format_bibliography_list, format_document_citations, list_styles, short_authors_display,
@@ -96,10 +98,19 @@ pub struct WordSidebarState {
     viewport_gen: u64,
     open_frames: u32,
     last_rendered_at: Option<Instant>,
-    just_opened: bool,
     needs_dock_snap: bool,
+    initial_builder_pos: Option<Pos2>,
+    initial_builder_size: Vec2,
+    native_hidden: bool,
+    sb_keyboard_mode: bool,
+    last_word_hwnd: isize,
+    last_word_title: String,
     last_word_rect: Option<[i32; 4]>,
+    #[cfg(not(target_os = "windows"))]
     last_level_top: Option<bool>,
+    last_word_cmd_at: Option<Instant>,
+    non_word_since: Option<Instant>,
+    auto_sync_due_at: Option<Instant>,
     last_track_check: Instant,
 }
 
@@ -136,10 +147,19 @@ impl WordSidebarState {
             viewport_gen: 1,
             open_frames: 0,
             last_rendered_at: None,
-            just_opened: false,
             needs_dock_snap: false,
+            initial_builder_pos: None,
+            initial_builder_size: vec2(372.0, 680.0),
+            native_hidden: false,
+            sb_keyboard_mode: false,
+            last_word_hwnd: 0,
+            last_word_title: String::new(),
             last_word_rect: None,
+            #[cfg(not(target_os = "windows"))]
             last_level_top: None,
+            last_word_cmd_at: None,
+            non_word_since: None,
+            auto_sync_due_at: None,
             last_track_check: Instant::now() - Duration::from_secs(10),
         }
     }
@@ -148,26 +168,50 @@ impl WordSidebarState {
         ViewportId::from_hash_of(("iterlit_word_companion_sidebar", self.viewport_gen))
     }
 
+    /// Record that we just dispatched a COM/VBA command to Word so transient focus handoffs
+    /// never cause the docked sidebar to flicker or hide.
+    pub fn note_word_command_dispatched(&mut self) {
+        self.last_word_cmd_at = Some(Instant::now());
+        self.non_word_since = None;
+    }
+
     fn begin_fresh_open(&mut self) {
         self.viewport_gen = self.viewport_gen.wrapping_add(1);
         self.open = true;
         self.open_frames = 0;
-        self.just_opened = true;
         self.needs_dock_snap = true;
         self.auto_dock = true;
+        self.native_hidden = false;
+        self.sb_keyboard_mode = false;
         self.last_word_rect = None;
-        self.last_level_top = None;
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.last_level_top = None;
+        }
+        self.non_word_since = None;
+        self.auto_sync_due_at = None;
+        self.last_word_cmd_at = Some(Instant::now());
+
+        let geom = compute_docked_geometry(self.sidebar_width, 1.0);
+        self.initial_builder_pos = geom.pos;
+        self.initial_builder_size = geom.size;
     }
 
     fn close_cleanly(&mut self) -> Option<String> {
         self.open = false;
         self.open_frames = 0;
-        self.just_opened = false;
         self.needs_dock_snap = false;
+        self.native_hidden = false;
+        self.sb_keyboard_mode = false;
         self.editing_cluster_id = None;
         self.last_rendered_at = None;
         self.last_word_rect = None;
-        self.last_level_top = None;
+        #[cfg(not(target_os = "windows"))]
+        {
+            self.last_level_top = None;
+        }
+        self.non_word_since = None;
+        self.auto_sync_due_at = None;
         // Bump generation immediately so the next reopen is guaranteed a clean brand-new OS window
         self.viewport_gen = self.viewport_gen.wrapping_add(1);
         self.active_session_id.take()
@@ -175,11 +219,10 @@ impl WordSidebarState {
 
     /// Toggle or reopen the docked Word sidebar when the user clicks "IterLit Sidebar" on Word's ribbon.
     pub fn handle_toggle(&mut self, snapshot: WordDocSnapshot) -> Option<String> {
-        let actively_visible = self.open
-            && self
-                .last_rendered_at
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-        if actively_visible {
+        let actually_shown = self.open
+            && !self.native_hidden
+            && is_sidebar_currently_visible(self.last_rendered_at);
+        if actually_shown {
             return self.close_cleanly();
         }
         let cancelled = self.active_session_id.take();
@@ -212,15 +255,14 @@ impl WordSidebarState {
             WordPickerMode::Style => SidebarTab::StyleBib,
             WordPickerMode::Cite => SidebarTab::References,
         };
-        let actively_visible = self.open
-            && self
-                .last_rendered_at
-                .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-        if !actively_visible {
+        let actually_shown = self.open
+            && !self.native_hidden
+            && is_sidebar_currently_visible(self.last_rendered_at);
+        if !actually_shown {
             self.begin_fresh_open();
         } else {
-            self.just_opened = true;
             self.needs_dock_snap = true;
+            self.last_word_cmd_at = Some(Instant::now());
         }
     }
 
@@ -266,6 +308,143 @@ impl WordSidebarState {
         }
     }
 
+    /// Background host tick called from `eframe::App::logic` so Word visibility, Backstage hiding,
+    /// Alt+Tab hiding, and multi-document switches (`Document1` -> `Document2`) stay 100% live
+    /// even while the sidebar is hidden (`SW_HIDE`) or the main IterLit window is minimized/in tray.
+    pub fn tick_native_host(&mut self, root_ctx: &Context) -> Vec<WordSidebarAction> {
+        let mut actions = Vec::new();
+        if !self.open {
+            return actions;
+        }
+
+        let now = Instant::now();
+        let poll_ms = if self.auto_dock { 50 } else { 100 };
+        let due_auto_sync = self.auto_sync_due_at.is_some_and(|t| now >= t);
+        let should_poll = self.needs_dock_snap
+            || due_auto_sync
+            || self.open_frames <= 5
+            || now.duration_since(self.last_track_check) >= Duration::from_millis(poll_ms);
+        if !should_poll {
+            return actions;
+        }
+        self.last_track_check = now;
+
+        #[cfg(target_os = "windows")]
+        {
+            match inspect_word_host(self.last_word_hwnd) {
+                WordHostSnapshot::ActiveDocument {
+                    word_hwnd,
+                    doc_title,
+                    canvas_phys_rect,
+                    word_scale,
+                    ..
+                } => {
+                    self.non_word_since = None;
+
+                    // Detect switching to another open Word document (e.g. Document1 -> Document2)
+                    let hwnd_changed = word_hwnd != 0 && word_hwnd != self.last_word_hwnd;
+                    let title_changed = !doc_title.is_empty() && doc_title != self.last_word_title;
+                    if hwnd_changed || title_changed {
+                        let had_prior = self.last_word_hwnd != 0 || !self.last_word_title.is_empty();
+                        self.last_word_hwnd = word_hwnd;
+                        if !doc_title.is_empty() {
+                            self.last_word_title = doc_title.clone();
+                            self.doc_name = doc_title;
+                        }
+                        self.last_word_rect = None;
+                        self.needs_dock_snap = true;
+                        if had_prior && self.active_session_id.is_none() {
+                            self.auto_sync_due_at = Some(now + Duration::from_millis(220));
+                        }
+                    }
+
+                    // Trigger background SyncState after document switch debounce settles
+                    if self.auto_sync_due_at.is_some_and(|t| now >= t)
+                        && self.active_session_id.is_none()
+                    {
+                        self.auto_sync_due_at = None;
+                        actions.push(WordSidebarAction::RunDirectWordCommand(
+                            WordSidebarCommand::SyncState,
+                        ));
+                    }
+
+                    // Snap & show (never stealing Word activation unless TextEdit typing is active)
+                    let rect_changed = self.last_word_rect != Some(canvas_phys_rect);
+                    let reposition = self.auto_dock || self.needs_dock_snap || self.open_frames <= 4;
+                    let should_apply = self.native_hidden
+                        || self.needs_dock_snap
+                        || self.open_frames <= 4
+                        || (self.auto_dock && rect_changed);
+                    if should_apply {
+                        let snapped = apply_native_show_and_dock(
+                            canvas_phys_rect,
+                            word_scale,
+                            self.sidebar_width,
+                            !self.sb_keyboard_mode,
+                            reposition,
+                        );
+                        if snapped {
+                            self.last_word_rect = Some(canvas_phys_rect);
+                            if self.native_hidden {
+                                self.native_hidden = false;
+                                root_ctx.request_repaint_of(self.current_viewport_id());
+                            }
+                            if self.open_frames >= 3 {
+                                self.needs_dock_snap = false;
+                            }
+                        }
+                    }
+                }
+                WordHostSnapshot::BackstageOrStartScreen => {
+                    // Word is showing File / Home / Start Screen — hide immediately so the
+                    // sidebar NEVER floats over Backstage or outside an actual open document.
+                    self.non_word_since = None;
+                    self.auto_sync_due_at = None;
+                    if !self.native_hidden {
+                        hide_native_sidebar();
+                        self.native_hidden = true;
+                        self.sb_keyboard_mode = false;
+                    }
+                }
+                WordHostSnapshot::NotWordForeground => {
+                    // Hide cleanly when the user switches to Chrome, another tab, desktop,
+                    // IterLit main app, or a Word modal dialog (Save As / Options).
+                    let in_cmd_grace = self
+                        .last_word_cmd_at
+                        .is_some_and(|t| t.elapsed() < Duration::from_millis(700));
+                    if !in_cmd_grace {
+                        let since = *self.non_word_since.get_or_insert(now);
+                        if !self.native_hidden
+                            && now.duration_since(since) >= Duration::from_millis(80)
+                        {
+                            hide_native_sidebar();
+                            self.native_hidden = true;
+                            self.sb_keyboard_mode = false;
+                        }
+                    }
+                }
+                WordHostSnapshot::TransientHandoff => {
+                    // `GetForegroundWindow() == 0` briefly during Windows focus transitions:
+                    // wait 300ms before hiding so citation insertion never causes a flicker.
+                    let since = *self.non_word_since.get_or_insert(now);
+                    if !self.native_hidden
+                        && now.duration_since(since) >= Duration::from_millis(300)
+                    {
+                        hide_native_sidebar();
+                        self.native_hidden = true;
+                        self.sb_keyboard_mode = false;
+                    }
+                }
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            let _ = root_ctx;
+        }
+
+        actions
+    }
+
     /// Render the independent borderless secondary Word-docked sidebar viewport when `self.open` is true.
     pub fn show(
         &mut self,
@@ -286,26 +465,32 @@ impl WordSidebarState {
             self.status_msg = None;
         }
 
-        let ppp = root_ctx.pixels_per_point().max(1.0);
-        let initial_geom = compute_docked_geometry(self.sidebar_width, ppp);
-
+        // Keep ViewportBuilder fields CONSTANT per open generation so eframe's
+        // `builder.patch()` never emits spurious OuterPosition / InnerSize / WindowLevel
+        // commands that fight our authoritative Win32 dock controller.
         let mut builder = ViewportBuilder::default()
             .with_title("IterLit Cite")
-            .with_inner_size(initial_geom.size)
+            .with_inner_size(self.initial_builder_size)
             .with_min_inner_size(vec2(300.0, 380.0))
             .with_decorations(false)
+            .with_has_shadow(false)
             .with_resizable(true)
             .with_minimize_button(false)
             .with_maximize_button(false)
             .with_taskbar(false)
-            .with_always_on_top();
+            .with_active(false);
 
-        if let Some(pos) = initial_geom.pos {
+        #[cfg(not(target_os = "windows"))]
+        {
+            builder = builder.with_always_on_top();
+        }
+
+        if let Some(pos) = self.initial_builder_pos {
             builder = builder.with_position(pos);
         }
 
-        // Keep periodic Word window tracking smooth while sidebar is docked
-        root_ctx.request_repaint_after(Duration::from_millis(if self.auto_dock { 50 } else { 150 }));
+        // Keep periodic Word window tracking smooth while sidebar is open
+        root_ctx.request_repaint_after(Duration::from_millis(if self.auto_dock { 50 } else { 120 }));
 
         let viewport_id = self.current_viewport_id();
         let mut close_requested_now = false;
@@ -342,8 +527,9 @@ impl WordSidebarState {
                 return;
             }
 
-            // Track native Microsoft Word canvas geometry & foreground Z-order
-            self.sync_dock_and_z_order(sb_ctx);
+            // Non-Windows platforms still update docking via ViewportCommands
+            #[cfg(not(target_os = "windows"))]
+            self.sync_dock_and_z_order_fallback(sb_ctx.ctx());
 
             // Escape cancels an active blocking Ribbon session (without closing the docked sidebar)
             if sb_ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape))
@@ -357,13 +543,20 @@ impl WordSidebarState {
             let pal = theme::palette(dark_mode);
             let outer_frame = Frame::new()
                 .fill(pal.bg_surface)
-                .stroke(Stroke::new(1.0, pal.border))
+                .stroke(Stroke::NONE)
                 .inner_margin(Margin::symmetric(10, 8));
 
             egui::CentralPanel::default()
                 .frame(outer_frame)
                 .show(sb_ctx, |ui| {
                     let inner_ctx = ui.ctx().clone();
+
+                    // Paint a crisp 1px native task-pane divider strictly along the left edge
+                    let full_rect = ui.ctx().content_rect();
+                    ui.painter().line_segment(
+                        [full_rect.left_top(), full_rect.left_bottom()],
+                        Stroke::new(1.0, pal.border),
+                    );
 
                     // Smooth left-edge resize handle so users can resize the borderless panel
                     let panel_rect = ui.max_rect();
@@ -387,6 +580,7 @@ impl WordSidebarState {
                         }
                     }
 
+                    let before_actions = actions.len();
                     self.render_sidebar_contents(
                         &inner_ctx,
                         ui,
@@ -396,10 +590,37 @@ impl WordSidebarState {
                         &mut actions,
                         &mut close_requested_now,
                     );
+
+                    // If a button triggered a Word action (Insert, Cite, Bib, Refresh, Style),
+                    // release any active search TextEdit focus so Word immediately stays active.
+                    if actions.len() > before_actions
+                        && let Some(fid) = inner_ctx.memory(|m| m.focused())
+                    {
+                        inner_ctx.memory_mut(|m| m.surrender_focus(fid));
+                    }
                 });
 
-            if self.just_opened && self.open_frames <= 2 {
-                sb_ctx.send_viewport_cmd(ViewportCommand::Focus);
+            // Sync WS_EX_NOACTIVATE so button clicks never steal Word's foreground activation
+            // (keeping Word's gray Mica background intact!), while TextEdit clicks seamlessly
+            // accept keyboard typing and hand focus straight back to Word afterward.
+            #[cfg(target_os = "windows")]
+            {
+                let mut wants_kb = sb_ctx.egui_wants_keyboard_input();
+                if wants_kb && self.sb_keyboard_mode && is_word_foreground_now() {
+                    // User clicked back into the Word document while a TextEdit was focused
+                    if let Some(fid) = sb_ctx.ctx().memory(|m| m.focused()) {
+                        sb_ctx.ctx().memory_mut(|m| m.surrender_focus(fid));
+                    }
+                    wants_kb = false;
+                }
+                if wants_kb && !self.sb_keyboard_mode {
+                    if set_native_keyboard_focus_mode(true, self.last_word_hwnd) {
+                        self.sb_keyboard_mode = true;
+                    }
+                } else if !wants_kb && self.sb_keyboard_mode {
+                    let _ = set_native_keyboard_focus_mode(false, self.last_word_hwnd);
+                    self.sb_keyboard_mode = false;
+                }
             }
         });
 
@@ -414,81 +635,21 @@ impl WordSidebarState {
         actions
     }
 
-    fn sync_dock_and_z_order(&mut self, sb_ctx: &Context) {
+    #[cfg(not(target_os = "windows"))]
+    fn sync_dock_and_z_order_fallback(&mut self, sb_ctx: &Context) {
         let now = Instant::now();
-        let poll_ms = if self.auto_dock { 50 } else { 150 };
-        let should_poll = self.needs_dock_snap
-            || self.open_frames <= 5
-            || now.duration_since(self.last_track_check) >= Duration::from_millis(poll_ms);
-        if !should_poll {
+        if !self.needs_dock_snap
+            && now.duration_since(self.last_track_check) < Duration::from_millis(200)
+        {
             return;
         }
         self.last_track_check = now;
-
-        let ppp = sb_ctx.pixels_per_point().max(1.0);
-
-        if let Some(info) = query_word_window_info() {
-            // Smart Z-order: float flush on top ONLY while Microsoft Word or our sidebar is active
-            let want_top = info.word_or_sidebar_foreground || self.open_frames <= 3;
-            let level_changed = self.last_level_top != Some(want_top);
-            if level_changed {
-                self.last_level_top = Some(want_top);
-                sb_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(if want_top {
-                    WindowLevel::AlwaysOnTop
-                } else {
-                    WindowLevel::Normal
-                }));
-                if !want_top {
-                    tuck_sidebar_behind_foreground(info.foreground_hwnd);
-                }
-            }
-
-            // Re-dock pixel-exact to Word's document canvas on open, snap click, resize, Word move,
-            // or whenever Word regains focus while docked.
-            let rect_changed = self.last_word_rect != Some(info.canvas_phys_rect);
-            let should_snap = self.needs_dock_snap
-                || self.open_frames <= 4
-                || (self.auto_dock && (rect_changed || (level_changed && want_top)));
-            if should_snap {
-                self.last_word_rect = Some(info.canvas_phys_rect);
-
-                // Prefer direct physical-pixel Win32 SetWindowPos so multi-monitor DPI never drifts
-                // and borderless / square-corner Task Pane styling is enforced deterministically.
-                let snapped_native = apply_native_dock_rect(
-                    info.canvas_phys_rect,
-                    info.word_scale,
-                    self.sidebar_width,
-                    want_top,
-                );
-                if snapped_native {
-                    if self.open_frames >= 3 {
-                        self.needs_dock_snap = false;
-                    }
-                } else {
-                    let geom = docked_geometry_from_canvas_rect(
-                        info.canvas_phys_rect,
-                        self.sidebar_width,
-                        ppp,
-                    );
-                    if let Some(pos) = geom.pos {
-                        sb_ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
-                    }
-                    sb_ctx.send_viewport_cmd(ViewportCommand::InnerSize(geom.size));
-                    if self.open_frames >= 10 {
-                        self.needs_dock_snap = false;
-                    }
-                }
-            }
-        } else {
-            // Word is minimized or closed: never stay floating above other applications
-            if self.last_level_top != Some(false) {
-                self.last_level_top = Some(false);
-                sb_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::Normal));
-                tuck_sidebar_behind_foreground(0);
-            }
-            if self.needs_dock_snap && self.open_frames >= 10 {
-                self.needs_dock_snap = false;
-            }
+        if self.last_level_top != Some(true) {
+            self.last_level_top = Some(true);
+            sb_ctx.send_viewport_cmd(ViewportCommand::WindowLevel(WindowLevel::AlwaysOnTop));
+        }
+        if self.needs_dock_snap && self.open_frames >= 2 {
+            self.needs_dock_snap = false;
         }
     }
 
@@ -901,15 +1062,11 @@ impl WordSidebarState {
         ui.add_space(6.0);
 
         // ---- Search & Filter Controls ----
-        let search_resp = ui.add(
+        let _search_resp = ui.add(
             TextEdit::singleline(&mut self.search_query)
                 .hint_text("Search title, authors, year, journal, DOI...")
                 .desired_width(ui.available_width()),
         );
-        if self.just_opened {
-            search_resp.request_focus();
-            self.just_opened = false;
-        }
 
         ui.add_space(3.0);
         ui.horizontal(|ui| {
@@ -1577,15 +1734,60 @@ struct DockedGeom {
     size: Vec2,
 }
 
-#[derive(Debug, Clone, Copy)]
-struct WordWindowInfo {
-    /// Physical screen rect `[left, top, right, bottom]` of Word's actual `_WwG` document
-    /// canvas vertical span paired with Word's visible right edge (below whatever Ribbon
-    /// height is active, above the bottom status bar, flush with Word's right border).
-    canvas_phys_rect: [i32; 4],
-    word_scale: f32,
-    word_or_sidebar_foreground: bool,
-    foreground_hwnd: isize,
+#[cfg(target_os = "windows")]
+#[derive(Debug, Clone)]
+enum WordHostSnapshot {
+    ActiveDocument {
+        word_hwnd: isize,
+        doc_title: String,
+        canvas_phys_rect: [i32; 4],
+        word_scale: f32,
+        #[allow(dead_code)]
+        fg_is_sidebar: bool,
+    },
+    BackstageOrStartScreen,
+    NotWordForeground,
+    TransientHandoff,
+}
+
+/// Extract a clean document title from Microsoft Word's window title bar
+/// (e.g. `"Document2 - Word"` -> `"Document2"`, `"Thesis.docx - Saved - Word"` -> `"Thesis.docx"`).
+pub(crate) fn parse_word_window_doc_title(raw: &str) -> String {
+    let mut s = raw.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("Word") || s.eq_ignore_ascii_case("Microsoft Word") {
+        return String::new();
+    }
+    const SUFFIXES: &[&str] = &[
+        " - Microsoft Word",
+        " - Word",
+        " - Saved to this PC",
+        " - Saved",
+        " - Unsaved",
+        " - Compatibility Mode",
+        " [Compatibility Mode]",
+        " - Read-Only",
+        " [Read-Only]",
+        " - Protected View",
+        " [Protected View]",
+    ];
+    loop {
+        let mut stripped = false;
+        for suf in SUFFIXES {
+            if let Some(prefix) = s.strip_suffix(suf) {
+                s = prefix.trim();
+                stripped = true;
+                break;
+            }
+        }
+        if !stripped {
+            break;
+        }
+    }
+    if s.eq_ignore_ascii_case("Word") || s.eq_ignore_ascii_case("Microsoft Word") {
+        String::new()
+    } else {
+        s.to_string()
+    }
 }
 
 fn docked_geometry_from_canvas_rect(canvas_rect: [i32; 4], sidebar_w: f32, scale: f32) -> DockedGeom {
@@ -1605,14 +1807,21 @@ fn docked_geometry_from_canvas_rect(canvas_rect: [i32; 4], sidebar_w: f32, scale
 }
 
 fn compute_docked_geometry(sidebar_w: f32, fallback_scale: f32) -> DockedGeom {
-    if let Some(info) = query_word_window_info() {
-        let s = if info.word_scale > 0.5 {
-            info.word_scale
+    #[cfg(target_os = "windows")]
+    if let WordHostSnapshot::ActiveDocument {
+        canvas_phys_rect,
+        word_scale,
+        ..
+    } = inspect_word_host(0)
+    {
+        let s = if word_scale > 0.5 {
+            word_scale
         } else {
             fallback_scale
         };
-        return docked_geometry_from_canvas_rect(info.canvas_phys_rect, sidebar_w, s);
+        return docked_geometry_from_canvas_rect(canvas_phys_rect, sidebar_w, s);
     }
+    let _ = fallback_scale;
     DockedGeom {
         pos: None,
         size: vec2(sidebar_w.clamp(300.0, 620.0), 680.0),
@@ -1621,7 +1830,7 @@ fn compute_docked_geometry(sidebar_w: f32, fallback_scale: f32) -> DockedGeom {
 
 /// Trigger `IterLitProject.IterLitCite.IterLit_ApplyPending` inside the user's already-running
 /// Microsoft Word instance (returns immediately from a background thread; ~25ms via Windows WSH).
-pub fn spawn_trigger_word_apply_pending(data_dir: &Path) {
+pub fn spawn_trigger_word_apply_pending(data_dir: &Path, refocus_word: bool) {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
@@ -1661,14 +1870,16 @@ WScript.Quit 1\r\n";
                         .status();
                 }
 
-                // Hand keyboard focus cleanly back to Word so the user can keep typing immediately
-                focus_word_window_native();
+                // Hand keyboard focus cleanly back to Word after insert/edit/bib/style actions
+                if refocus_word {
+                    focus_word_window_native(0);
+                }
             })
             .ok();
     }
     #[cfg(target_os = "macos")]
     {
-        let _ = data_dir;
+        let _ = (data_dir, refocus_word);
         std::thread::Builder::new()
             .name("iterlit-word-trigger".to_string())
             .spawn(move || {
@@ -1683,56 +1894,65 @@ WScript.Quit 1\r\n";
     }
     #[cfg(not(any(target_os = "windows", target_os = "macos")))]
     {
-        let _ = data_dir;
+        let _ = (data_dir, refocus_word);
     }
 }
 
-#[cfg(target_os = "windows")]
-fn query_word_window_info() -> Option<WordWindowInfo> {
-    win32_word::query_word_window_info()
+fn is_sidebar_currently_visible(last_rendered_at: Option<Instant>) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(vis) = win32_word::is_sidebar_window_visible() {
+            return vis;
+        }
+    }
+    last_rendered_at.is_some_and(|t| t.elapsed() < Duration::from_secs(2))
 }
 
-#[cfg(not(target_os = "windows"))]
-fn query_word_window_info() -> Option<WordWindowInfo> {
-    None
+#[cfg(target_os = "windows")]
+fn inspect_word_host(preferred_word_hwnd: isize) -> WordHostSnapshot {
+    win32_word::inspect_word_host(preferred_word_hwnd)
 }
 
 #[cfg(target_os = "windows")]
-fn apply_native_dock_rect(
+fn apply_native_show_and_dock(
     canvas_phys_rect: [i32; 4],
     word_scale: f32,
     sidebar_w_logical: f32,
-    topmost: bool,
+    no_activate: bool,
+    reposition: bool,
 ) -> bool {
-    win32_word::apply_native_dock_rect(canvas_phys_rect, word_scale, sidebar_w_logical, topmost)
-}
-
-#[cfg(not(target_os = "windows"))]
-fn apply_native_dock_rect(
-    _canvas_phys_rect: [i32; 4],
-    _word_scale: f32,
-    _sidebar_w_logical: f32,
-    _topmost: bool,
-) -> bool {
-    false
+    win32_word::apply_native_show_and_dock(
+        canvas_phys_rect,
+        word_scale,
+        sidebar_w_logical,
+        no_activate,
+        reposition,
+    )
 }
 
 #[cfg(target_os = "windows")]
-fn tuck_sidebar_behind_foreground(fg_hwnd: isize) {
-    win32_word::tuck_sidebar_behind_foreground(fg_hwnd);
+fn hide_native_sidebar() {
+    win32_word::hide_native_sidebar();
 }
 
-#[cfg(not(target_os = "windows"))]
-fn tuck_sidebar_behind_foreground(_fg_hwnd: isize) {}
+#[cfg(target_os = "windows")]
+fn set_native_keyboard_focus_mode(typing_in_sidebar: bool, preferred_word_hwnd: isize) -> bool {
+    win32_word::set_native_keyboard_focus_mode(typing_in_sidebar, preferred_word_hwnd)
+}
 
 #[cfg(target_os = "windows")]
-fn focus_word_window_native() {
-    win32_word::focus_word_window();
+fn is_word_foreground_now() -> bool {
+    win32_word::is_word_foreground_now()
+}
+
+#[cfg(target_os = "windows")]
+fn focus_word_window_native(preferred_word_hwnd: isize) {
+    win32_word::focus_word_window(preferred_word_hwnd);
 }
 
 #[cfg(target_os = "windows")]
 mod win32_word {
-    use super::WordWindowInfo;
+    use super::{WordHostSnapshot, parse_word_window_doc_title};
     use std::ffi::c_void;
 
     #[repr(C)]
@@ -1748,18 +1968,24 @@ mod win32_word {
     const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
     const DWMWCP_DONOTROUND: u32 = 1;
     const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
     const WS_CAPTION: u32 = 0x00C0_0000;
     const WS_THICKFRAME: u32 = 0x0004_0000;
     const WS_SYSMENU: u32 = 0x0008_0000;
     const WS_MINIMIZEBOX: u32 = 0x0002_0000;
     const WS_MAXIMIZEBOX: u32 = 0x0001_0000;
+    const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
+    const WS_EX_APPWINDOW: u32 = 0x0004_0000;
+    const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
     const HWND_TOPMOST: isize = -1;
     const HWND_NOTOPMOST: isize = -2;
-    const HWND_BOTTOM: isize = 1;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOZORDER: u32 = 0x0004;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_FRAMECHANGED: u32 = 0x0020;
+    const SW_HIDE: i32 = 0;
+    const SW_SHOWNOACTIVATE: i32 = 4;
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -1769,8 +1995,10 @@ mod win32_word {
             cb: unsafe extern "system" fn(isize, isize) -> i32,
             lparam: isize,
         ) -> i32;
+        fn IsWindow(hwnd: isize) -> i32;
         fn IsWindowVisible(hwnd: isize) -> i32;
         fn IsIconic(hwnd: isize) -> i32;
+        fn GetParent(hwnd: isize) -> isize;
         fn GetClassNameW(hwnd: isize, buf: *mut u16, max_count: i32) -> i32;
         fn GetWindowTextW(hwnd: isize, buf: *mut u16, max_count: i32) -> i32;
         fn GetWindowRect(hwnd: isize, rect: *mut Rect) -> i32;
@@ -1780,6 +2008,7 @@ mod win32_word {
         fn GetForegroundWindow() -> isize;
         fn GetWindowThreadProcessId(hwnd: isize, pid: *mut u32) -> u32;
         fn SetForegroundWindow(hwnd: isize) -> i32;
+        fn ShowWindow(hwnd: isize, cmd_show: i32) -> i32;
         fn SetWindowPos(
             hwnd: isize,
             insert_after: isize,
@@ -1817,12 +2046,41 @@ mod win32_word {
     }
 
     fn window_title(hwnd: isize) -> String {
-        let mut buf = [0u16; 128];
+        let mut buf = [0u16; 256];
         let len = unsafe { GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32) };
         if len <= 0 {
             return String::new();
         }
         String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    fn window_pid(hwnd: isize) -> u32 {
+        let mut pid: u32 = 0;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        pid
+    }
+
+    fn is_valid_visible_word_hwnd(hwnd: isize) -> bool {
+        hwnd != 0
+            && unsafe { IsWindow(hwnd) } != 0
+            && unsafe { IsWindowVisible(hwnd) } != 0
+            && unsafe { IsIconic(hwnd) } == 0
+            && class_name(hwnd) == "OpusApp"
+    }
+
+    fn is_ancestor_chain_visible(mut hwnd: isize, stop_at: isize) -> bool {
+        let mut depth = 0;
+        while hwnd != 0 && depth < 12 {
+            if unsafe { IsWindowVisible(hwnd) } == 0 {
+                return false;
+            }
+            if hwnd == stop_at {
+                return true;
+            }
+            hwnd = unsafe { GetParent(hwnd) };
+            depth += 1;
+        }
+        true
     }
 
     fn visible_rect(hwnd: isize) -> Option<[i32; 4]> {
@@ -1845,63 +2103,88 @@ mod win32_word {
     }
 
     struct CanvasSearch {
+        word_hwnd: isize,
+        word_w: i32,
+        word_h: i32,
         best_rect: Option<[i32; 4]>,
         best_area: i64,
+        has_backstage: bool,
     }
 
     unsafe extern "system" fn enum_canvas_proc(hwnd: isize, lparam: isize) -> i32 {
         if unsafe { IsWindowVisible(hwnd) } == 0 {
             return 1;
         }
+        let st = unsafe { &mut *(lparam as *mut CanvasSearch) };
+        let cls = class_name(hwnd);
+
+        // Detect Microsoft Word File / Backstage / Home / Start Screen overlays!
+        // When Backstage is open, Office hosts it inside `FullpageUIHost` or a full-window
+        // `NetUIHWND` (>60% of both Word width and height). Hide the sidebar immediately.
+        if cls == "FullpageUIHost" || cls == "NetUIHWND" {
+            let mut r = Rect::default();
+            if unsafe { GetWindowRect(hwnd, &mut r) } != 0 {
+                let w = r.right - r.left;
+                let h = r.bottom - r.top;
+                if cls == "FullpageUIHost" && w > 240 && h > 240 {
+                    st.has_backstage = true;
+                    return 0;
+                }
+                if cls == "NetUIHWND"
+                    && st.word_w > 0
+                    && st.word_h > 0
+                    && w * 10 >= st.word_w * 6
+                    && h * 10 >= st.word_h * 6
+                {
+                    st.has_backstage = true;
+                    return 0;
+                }
+            }
+        }
+
         // `_WwG` is Microsoft Word's document viewport canvas (sits strictly below the
         // Ribbon/bars and strictly above the status bar at any Ribbon density or DPI).
-        if class_name(hwnd) == "_WwG" {
+        if cls == "_WwG" && is_ancestor_chain_visible(hwnd, st.word_hwnd) {
             let mut r = Rect::default();
             if unsafe { GetWindowRect(hwnd, &mut r) } != 0 {
                 let w = i64::from(r.right - r.left).max(0);
                 let h = i64::from(r.bottom - r.top).max(0);
                 let area = w.saturating_mul(h);
-                if area > 10_000 {
-                    let st = unsafe { &mut *(lparam as *mut CanvasSearch) };
-                    if area > st.best_area {
-                        st.best_area = area;
-                        st.best_rect = Some([r.left, r.top, r.right, r.bottom]);
-                    }
+                if w > 120 && h > 120 && area > st.best_area {
+                    st.best_area = area;
+                    st.best_rect = Some([r.left, r.top, r.right, r.bottom]);
                 }
             }
         }
         1
     }
 
-    fn find_word_canvas_rect(word_hwnd: isize, word_scale: f32) -> Option<[i32; 4]> {
-        let word_outer = visible_rect(word_hwnd);
+    fn find_active_word_canvas_rect(word_hwnd: isize) -> Option<[i32; 4]> {
+        let word_outer = visible_rect(word_hwnd)?;
+        let word_w = word_outer[2] - word_outer[0];
+        let word_h = word_outer[3] - word_outer[1];
         let mut search = CanvasSearch {
+            word_hwnd,
+            word_w,
+            word_h,
             best_rect: None,
             best_area: 0,
+            has_backstage: false,
         };
         let ptr = &mut search as *mut CanvasSearch as isize;
         let _ = unsafe { EnumChildWindows(word_hwnd, enum_canvas_proc, ptr) };
-        if let Some(wwg) = search.best_rect {
-            // Pair `_WwG`'s exact vertical bounds (strictly below the Ribbon, strictly above
-            // the status bar) with Word's visible right edge so the docked sidebar sits
-            // razor-flush against Word's right border (covering the scrollbar edge just like
-            // Word's native Task Pane, with zero floating gap).
-            let left = word_outer.map_or(wwg[0], |r| r[0].min(wwg[0]));
-            let right = word_outer.map_or(wwg[2], |r| r[2].max(wwg[2]));
-            return Some([left, wwg[1], right, wwg[3]]);
+        if search.has_backstage {
+            return None;
         }
-        // Fallback when Word is on its Start Screen (no `_WwG` canvas yet)
-        let r = word_outer?;
-        let top_inset = (148.0 * word_scale).round() as i32;
-        let bot_inset = (26.0 * word_scale).round() as i32;
-        Some([r[0], r[1] + top_inset, r[2], r[3] - bot_inset])
+        // Strictly require a real visible `_WwG` document canvas (never show on Start Screen!)
+        let wwg = search.best_rect?;
+        let left = word_outer[0].min(wwg[0]);
+        let right = word_outer[2].max(wwg[2]);
+        Some([left, wwg[1], right, wwg[3]])
     }
 
     unsafe extern "system" fn enum_word_proc(hwnd: isize, lparam: isize) -> i32 {
-        if unsafe { IsWindowVisible(hwnd) } == 0 || unsafe { IsIconic(hwnd) } != 0 {
-            return 1;
-        }
-        if class_name(hwnd) == "OpusApp" {
+        if is_valid_visible_word_hwnd(hwnd) {
             let slot = unsafe { &mut *(lparam as *mut isize) };
             if *slot == 0 {
                 *slot = hwnd;
@@ -1911,28 +2194,27 @@ mod win32_word {
         1
     }
 
+    struct SidebarSearch {
+        visible_match: isize,
+        hidden_match: isize,
+    }
+
     unsafe extern "system" fn enum_sidebar_proc(hwnd: isize, lparam: isize) -> i32 {
-        if unsafe { IsWindowVisible(hwnd) } == 0 {
-            return 1;
-        }
-        let mut pid: u32 = 0;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-        if pid == std::process::id() && window_title(hwnd) == "IterLit Cite" {
-            let slot = unsafe { &mut *(lparam as *mut isize) };
-            *slot = hwnd;
-            return 0;
+        if window_pid(hwnd) == std::process::id() && window_title(hwnd) == "IterLit Cite" {
+            let st = unsafe { &mut *(lparam as *mut SidebarSearch) };
+            if unsafe { IsWindowVisible(hwnd) } != 0 {
+                st.visible_match = hwnd;
+                return 0;
+            } else if st.hidden_match == 0 {
+                st.hidden_match = hwnd;
+            }
         }
         1
     }
 
-    fn find_top_word_hwnd() -> isize {
-        let fg = unsafe { GetForegroundWindow() };
-        if fg != 0
-            && unsafe { IsWindowVisible(fg) } != 0
-            && unsafe { IsIconic(fg) } == 0
-            && class_name(fg) == "OpusApp"
-        {
-            return fg;
+    fn find_any_word_hwnd(preferred: isize) -> isize {
+        if is_valid_visible_word_hwnd(preferred) {
+            return preferred;
         }
         let mut found: isize = 0;
         let ptr = &mut found as *mut isize as isize;
@@ -1941,46 +2223,88 @@ mod win32_word {
     }
 
     fn find_sidebar_hwnd() -> isize {
-        let mut found: isize = 0;
-        let ptr = &mut found as *mut isize as isize;
+        let mut search = SidebarSearch {
+            visible_match: 0,
+            hidden_match: 0,
+        };
+        let ptr = &mut search as *mut SidebarSearch as isize;
         let _ = unsafe { EnumWindows(enum_sidebar_proc, ptr) };
-        found
+        if search.visible_match != 0 {
+            search.visible_match
+        } else {
+            search.hidden_match
+        }
     }
 
-    pub(super) fn query_word_window_info() -> Option<WordWindowInfo> {
-        let word_hwnd = find_top_word_hwnd();
-        if word_hwnd == 0 {
+    pub(super) fn is_sidebar_window_visible() -> Option<bool> {
+        let sb_hwnd = find_sidebar_hwnd();
+        if sb_hwnd == 0 {
             return None;
         }
-        let dpi = unsafe { GetDpiForWindow(word_hwnd) };
-        let word_scale = if dpi >= 48 { dpi as f32 / 96.0 } else { 1.0 };
-        let canvas_phys_rect = find_word_canvas_rect(word_hwnd, word_scale)?;
-
-        let fg = unsafe { GetForegroundWindow() };
-        let mut fg_is_word_or_sidebar = false;
-        if fg != 0 {
-            let fg_cls = class_name(fg);
-            if fg_cls == "OpusApp" {
-                fg_is_word_or_sidebar = true;
-            } else {
-                let mut pid: u32 = 0;
-                unsafe { GetWindowThreadProcessId(fg, &mut pid) };
-                if pid == std::process::id() && window_title(fg) == "IterLit Cite" {
-                    fg_is_word_or_sidebar = true;
-                }
-            }
-        }
-
-        Some(WordWindowInfo {
-            canvas_phys_rect,
-            word_scale,
-            word_or_sidebar_foreground: fg_is_word_or_sidebar,
-            foreground_hwnd: fg,
-        })
+        Some(unsafe { IsWindowVisible(sb_hwnd) } != 0)
     }
 
-    fn enforce_borderless_pane_style(sb_hwnd: isize) -> u32 {
-        // Ensure Windows 11 never draws rounded popup corners on our docked pane
+    fn is_word_modal_dialog_class(cls: &str) -> bool {
+        matches!(cls, "#32770" | "bosa_sdm_msword" | "NUIDialog" | "MsoSplash")
+    }
+
+    pub(super) fn is_word_foreground_now() -> bool {
+        let fg = unsafe { GetForegroundWindow() };
+        fg != 0 && class_name(fg) == "OpusApp"
+    }
+
+    pub(super) fn inspect_word_host(preferred_word_hwnd: isize) -> WordHostSnapshot {
+        let fg = unsafe { GetForegroundWindow() };
+        if fg == 0 {
+            return WordHostSnapshot::TransientHandoff;
+        }
+
+        let sb_hwnd = find_sidebar_hwnd();
+        let fg_cls = class_name(fg);
+        let mut fg_is_sidebar = false;
+
+        let word_hwnd = if fg_cls == "OpusApp" && is_valid_visible_word_hwnd(fg) {
+            fg
+        } else if sb_hwnd != 0 && fg == sb_hwnd {
+            fg_is_sidebar = true;
+            find_any_word_hwnd(preferred_word_hwnd)
+        } else {
+            // Check whether `fg` is an in-process Word Ribbon/tooltip/dropdown (same PID as Word,
+            // excluding modal dialogs like Save As / Options where the sidebar should hide).
+            let candidate = find_any_word_hwnd(preferred_word_hwnd);
+            if candidate != 0
+                && window_pid(fg) == window_pid(candidate)
+                && !is_word_modal_dialog_class(&fg_cls)
+            {
+                candidate
+            } else {
+                return WordHostSnapshot::NotWordForeground;
+            }
+        };
+
+        if word_hwnd == 0 {
+            return WordHostSnapshot::NotWordForeground;
+        }
+
+        let Some(canvas_phys_rect) = find_active_word_canvas_rect(word_hwnd) else {
+            return WordHostSnapshot::BackstageOrStartScreen;
+        };
+
+        let dpi = unsafe { GetDpiForWindow(word_hwnd) };
+        let word_scale = if dpi >= 48 { dpi as f32 / 96.0 } else { 1.0 };
+        let doc_title = parse_word_window_doc_title(&window_title(word_hwnd));
+
+        WordHostSnapshot::ActiveDocument {
+            word_hwnd,
+            doc_title,
+            canvas_phys_rect,
+            word_scale,
+            fg_is_sidebar,
+        }
+    }
+
+    fn enforce_pane_styles(sb_hwnd: isize, no_activate: bool) -> u32 {
+        // Disable Windows 11 rounded corners so the sidebar sits razor-flush against Word
         let corner_pref = DWMWCP_DONOTROUND;
         let _ = unsafe {
             DwmSetWindowAttribute(
@@ -1991,59 +2315,137 @@ mod win32_word {
             )
         };
 
+        let mut frame_flag = 0;
+
         // Strip any native title bar / thick resize frame bits so the sidebar is strictly borderless
         let style = unsafe { GetWindowLongW(sb_hwnd, GWL_STYLE) } as u32;
         let unwanted = WS_CAPTION | WS_THICKFRAME | WS_SYSMENU | WS_MINIMIZEBOX | WS_MAXIMIZEBOX;
         if (style & unwanted) != 0 {
             let clean = (style & !unwanted) as i32;
             unsafe { SetWindowLongW(sb_hwnd, GWL_STYLE, clean) };
-            SWP_FRAMECHANGED
-        } else {
-            0
+            frame_flag = SWP_FRAMECHANGED;
         }
+
+        // Enforce WS_EX_TOOLWINDOW (never appears in Alt+Tab / taskbar) and conditional
+        // WS_EX_NOACTIVATE (clicking buttons never deactivates Word / turns Mica black!)
+        let ex_style = unsafe { GetWindowLongW(sb_hwnd, GWL_EXSTYLE) } as u32;
+        let mut desired_ex = (ex_style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        if no_activate {
+            desired_ex |= WS_EX_NOACTIVATE;
+        } else {
+            desired_ex &= !WS_EX_NOACTIVATE;
+        }
+        if desired_ex != ex_style {
+            unsafe { SetWindowLongW(sb_hwnd, GWL_EXSTYLE, desired_ex as i32) };
+            frame_flag = SWP_FRAMECHANGED;
+        }
+
+        frame_flag
     }
 
-    pub(super) fn apply_native_dock_rect(
+    pub(super) fn apply_native_show_and_dock(
         canvas_phys_rect: [i32; 4],
         word_scale: f32,
         sidebar_w_logical: f32,
-        topmost: bool,
+        no_activate: bool,
+        reposition: bool,
     ) -> bool {
         let sb_hwnd = find_sidebar_hwnd();
         if sb_hwnd == 0 {
             return false;
         }
-        let frame_flag = enforce_borderless_pane_style(sb_hwnd);
-        let w_phys = (sidebar_w_logical.clamp(300.0, 620.0) * word_scale.max(0.5)).round() as i32;
-        let left = canvas_phys_rect[0];
-        let top = canvas_phys_rect[1];
-        let right = canvas_phys_rect[2];
-        let bottom = canvas_phys_rect[3];
-        let x = (right - w_phys).max(left + 120);
-        let h = (bottom - top).max(320);
-        let z = if topmost {
-            HWND_TOPMOST
+        let frame_flag = enforce_pane_styles(sb_hwnd, no_activate);
+        if unsafe { IsWindowVisible(sb_hwnd) } == 0 {
+            unsafe { ShowWindow(sb_hwnd, SW_SHOWNOACTIVATE) };
+        }
+        if reposition {
+            let w_phys =
+                (sidebar_w_logical.clamp(300.0, 620.0) * word_scale.max(0.5)).round() as i32;
+            let left = canvas_phys_rect[0];
+            let top = canvas_phys_rect[1];
+            let right = canvas_phys_rect[2];
+            let bottom = canvas_phys_rect[3];
+            let x = (right - w_phys).max(left + 120);
+            let h = (bottom - top).max(320);
+            unsafe {
+                SetWindowPos(
+                    sb_hwnd,
+                    HWND_TOPMOST,
+                    x,
+                    top,
+                    w_phys,
+                    h,
+                    SWP_NOACTIVATE | frame_flag,
+                ) != 0
+            }
         } else {
-            HWND_NOTOPMOST
-        };
-        unsafe { SetWindowPos(sb_hwnd, z, x, top, w_phys, h, SWP_NOACTIVATE | frame_flag) != 0 }
+            unsafe {
+                SetWindowPos(
+                    sb_hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | frame_flag,
+                ) != 0
+            }
+        }
     }
 
-    pub(super) fn tuck_sidebar_behind_foreground(fg_hwnd: isize) {
+    pub(super) fn hide_native_sidebar() {
         let sb_hwnd = find_sidebar_hwnd();
-        if sb_hwnd == 0 || sb_hwnd == fg_hwnd {
+        if sb_hwnd == 0 {
             return;
         }
-        let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
         unsafe {
-            let _ = SetWindowPos(sb_hwnd, HWND_NOTOPMOST, 0, 0, 0, 0, flags);
-            let target = if fg_hwnd != 0 { fg_hwnd } else { HWND_BOTTOM };
-            let _ = SetWindowPos(sb_hwnd, target, 0, 0, 0, 0, flags);
+            let _ = SetWindowPos(
+                sb_hwnd,
+                HWND_NOTOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            let _ = ShowWindow(sb_hwnd, SW_HIDE);
         }
     }
 
-    pub(super) fn focus_word_window() {
-        let hwnd = find_top_word_hwnd();
+    pub(super) fn set_native_keyboard_focus_mode(
+        typing_in_sidebar: bool,
+        preferred_word_hwnd: isize,
+    ) -> bool {
+        let sb_hwnd = find_sidebar_hwnd();
+        if sb_hwnd == 0 {
+            return false;
+        }
+        let frame_flag = enforce_pane_styles(sb_hwnd, !typing_in_sidebar);
+        if frame_flag != 0 {
+            unsafe {
+                let _ = SetWindowPos(
+                    sb_hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | frame_flag,
+                );
+            }
+        }
+        if typing_in_sidebar {
+            unsafe {
+                let _ = SetForegroundWindow(sb_hwnd);
+            }
+        } else {
+            focus_word_window(preferred_word_hwnd);
+        }
+        true
+    }
+
+    pub(super) fn focus_word_window(preferred_word_hwnd: isize) {
+        let hwnd = find_any_word_hwnd(preferred_word_hwnd);
         if hwnd != 0 {
             let _ = unsafe { SetForegroundWindow(hwnd) };
         }
@@ -2062,6 +2464,43 @@ mod tests {
         assert!((pos.y - 148.0).abs() < 0.5);
         assert!((geom.size.x - 372.0).abs() < 0.5);
         assert!((geom.size.y - (1054.0 - 148.0)).abs() < 0.5);
+    }
+
+    #[test]
+    fn parse_word_window_doc_title_strips_word_chrome_suffixes() {
+        assert_eq!(parse_word_window_doc_title("Document2 - Word"), "Document2");
+        assert_eq!(
+            parse_word_window_doc_title("Thesis_v3.docx - Saved - Word"),
+            "Thesis_v3.docx"
+        );
+        assert_eq!(
+            parse_word_window_doc_title("Paper.docx - Compatibility Mode - Word"),
+            "Paper.docx"
+        );
+        assert_eq!(
+            parse_word_window_doc_title("Draft.docx [Read-Only] - Microsoft Word"),
+            "Draft.docx"
+        );
+        assert_eq!(parse_word_window_doc_title("Word"), "");
+    }
+
+    #[test]
+    fn hidden_sidebar_reopens_instead_of_closing_on_toggle() {
+        let mut sb = WordSidebarState::new();
+        let snap = WordDocSnapshot {
+            doc_name: "Document1".to_string(),
+            style_id: "nature".to_string(),
+            ..Default::default()
+        };
+        sb.handle_toggle(snap.clone());
+        assert!(sb.open);
+        // Simulate sidebar auto-hidden while user was on Backstage or in Chrome
+        sb.native_hidden = true;
+        sb.last_rendered_at = Some(Instant::now());
+        // Clicking IterLit Sidebar on the Ribbon must reopen/show, NOT close!
+        sb.handle_toggle(snap);
+        assert!(sb.open);
+        assert!(!sb.native_hidden);
     }
 
     #[test]

@@ -1735,12 +1735,13 @@ impl LitReaderApp {
                                         );
                                     }
                                 } else if let Some(ref bridge) = self.bridge {
+                                    self.word_sidebar.note_word_command_dispatched();
                                     bridge.queue_word_sidebar_command(
                                         WordSidebarCommand::ChangeStyle {
                                             style_id: info.id.clone(),
                                         },
                                     );
-                                    spawn_trigger_word_apply_pending(&self.paths.data_dir);
+                                    spawn_trigger_word_apply_pending(&self.paths.data_dir, true);
                                 }
                             }
                             Err(err) => {
@@ -4204,6 +4205,81 @@ impl LitReaderApp {
         best_fresh
     }
 
+    fn handle_word_sidebar_actions(
+        &mut self,
+        sidebar_actions: Vec<WordSidebarAction>,
+        ctx: &Context,
+    ) {
+        for sact in sidebar_actions {
+            match sact {
+                WordSidebarAction::ResolveSessionCite {
+                    session_id,
+                    style_id,
+                    items,
+                } => {
+                    self.word_sidebar.note_word_command_dispatched();
+                    if let Some(ref bridge) = self.bridge {
+                        let _ = bridge.resolve_word_picker(
+                            &session_id,
+                            WordPickerResolution::InsertOrUpdate { style_id, items },
+                        );
+                    }
+                }
+                WordSidebarAction::ResolveSessionStyle {
+                    session_id,
+                    style_id,
+                } => {
+                    self.word_sidebar.note_word_command_dispatched();
+                    if let Some(ref bridge) = self.bridge {
+                        let _ = bridge.resolve_word_picker(
+                            &session_id,
+                            WordPickerResolution::ChangeStyle { style_id },
+                        );
+                    }
+                }
+                WordSidebarAction::CancelSession { session_id } => {
+                    if let Some(ref bridge) = self.bridge {
+                        let _ = bridge
+                            .resolve_word_picker(&session_id, WordPickerResolution::Cancel);
+                    }
+                }
+                WordSidebarAction::RunDirectWordCommand(cmd) => {
+                    self.word_sidebar.note_word_command_dispatched();
+                    let refocus_word = !matches!(cmd, WordSidebarCommand::SyncState);
+                    if let Some(ref bridge) = self.bridge {
+                        bridge.queue_word_sidebar_command(cmd);
+                        spawn_trigger_word_apply_pending(&self.paths.data_dir, refocus_word);
+                    }
+                }
+                WordSidebarAction::OpenPaperInMainApp(pid) => {
+                    self.open_paper_tab(&pid, true);
+                    self.window_hidden_to_tray = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                WordSidebarAction::OpenMainApp => {
+                    self.window_hidden_to_tray = false;
+                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                WordSidebarAction::SearchCslCatalog { query } => {
+                    self.spawn_csl_catalog_search(query, true);
+                }
+                WordSidebarAction::InstallAndApplyCslStyle { style_id } => {
+                    self.spawn_csl_style_install(style_id, true, false);
+                }
+                WordSidebarAction::ImportCslFile(path) => {
+                    self.spawn_csl_file_import(path, true, false);
+                }
+                WordSidebarAction::CopyText(text) => {
+                    if let Ok(mut cb) = arboard::Clipboard::new() {
+                        let _ = cb.set_text(text);
+                    }
+                }
+            }
+        }
+    }
+
     fn save_window_bounds_if_due(&mut self, ctx: &Context, force: bool) {
         if !force && self.last_window_save.elapsed() < Duration::from_secs(3) {
             return;
@@ -4247,6 +4323,19 @@ impl eframe::App for LitReaderApp {
         }
     }
 
+    fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background_events(ctx);
+        let bg_sidebar_actions = self.word_sidebar.tick_native_host(ctx);
+        if !bg_sidebar_actions.is_empty() {
+            self.handle_word_sidebar_actions(bg_sidebar_actions, ctx);
+        }
+        if self.word_sidebar.open {
+            ctx.request_repaint_after(Duration::from_millis(60));
+        } else if self.window_hidden_to_tray {
+            ctx.request_repaint_after(Duration::from_millis(350));
+        }
+    }
+
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
 
@@ -4261,7 +4350,6 @@ impl eframe::App for LitReaderApp {
             }
         }
 
-        self.poll_background_events(&ctx);
         self.handle_global_shortcuts(&ctx);
         self.save_window_bounds_if_due(&ctx, false);
 
@@ -4980,69 +5068,8 @@ impl eframe::App for LitReaderApp {
             &self.papers,
             &self.collections,
         );
-        for sact in sidebar_actions {
-            match sact {
-                WordSidebarAction::ResolveSessionCite {
-                    session_id,
-                    style_id,
-                    items,
-                } => {
-                    if let Some(ref bridge) = self.bridge {
-                        let _ = bridge.resolve_word_picker(
-                            &session_id,
-                            WordPickerResolution::InsertOrUpdate { style_id, items },
-                        );
-                    }
-                }
-                WordSidebarAction::ResolveSessionStyle {
-                    session_id,
-                    style_id,
-                } => {
-                    if let Some(ref bridge) = self.bridge {
-                        let _ = bridge.resolve_word_picker(
-                            &session_id,
-                            WordPickerResolution::ChangeStyle { style_id },
-                        );
-                    }
-                }
-                WordSidebarAction::CancelSession { session_id } => {
-                    if let Some(ref bridge) = self.bridge {
-                        let _ = bridge
-                            .resolve_word_picker(&session_id, WordPickerResolution::Cancel);
-                    }
-                }
-                WordSidebarAction::RunDirectWordCommand(cmd) => {
-                    if let Some(ref bridge) = self.bridge {
-                        bridge.queue_word_sidebar_command(cmd);
-                        spawn_trigger_word_apply_pending(&self.paths.data_dir);
-                    }
-                }
-                WordSidebarAction::OpenPaperInMainApp(pid) => {
-                    self.open_paper_tab(&pid, true);
-                    self.window_hidden_to_tray = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
-                WordSidebarAction::OpenMainApp => {
-                    self.window_hidden_to_tray = false;
-                    ctx.send_viewport_cmd(ViewportCommand::Visible(true));
-                    ctx.send_viewport_cmd(ViewportCommand::Focus);
-                }
-                WordSidebarAction::SearchCslCatalog { query } => {
-                    self.spawn_csl_catalog_search(query, true);
-                }
-                WordSidebarAction::InstallAndApplyCslStyle { style_id } => {
-                    self.spawn_csl_style_install(style_id, true, false);
-                }
-                WordSidebarAction::ImportCslFile(path) => {
-                    self.spawn_csl_file_import(path, true, false);
-                }
-                WordSidebarAction::CopyText(text) => {
-                    if let Ok(mut cb) = arboard::Clipboard::new() {
-                        let _ = cb.set_text(text);
-                    }
-                }
-            }
+        if !sidebar_actions.is_empty() {
+            self.handle_word_sidebar_actions(sidebar_actions, &ctx);
         }
 
         let pal_ctx = PaletteContext {
