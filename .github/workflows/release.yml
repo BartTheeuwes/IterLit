@@ -1,0 +1,101 @@
+name: Release IterLit
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  ONNXRUNTIME_VERSION: "1.32.0"
+
+jobs:
+  build-windows:
+    name: Build Windows x64 Portable + Extensions + Word Manifest
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build IterLit release binary
+        run: cargo build --release --bin iterlit
+
+      - name: Fetch PDFium & ONNX Runtime Windows x64 DLLs
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path bin | Out-Null
+
+          # 1. PDFium (BSD/MIT prebuilt binary from bblanchon/pdfium-binaries)
+          $pdfiumUrl = "https://github.com/bblanchon/pdfium-binaries/releases/latest/download/pdfium-win-x64.tgz"
+          Invoke-WebRequest -Uri $pdfiumUrl -OutFile pdfium.tgz
+          tar -xzf pdfium.tgz -C bin
+          if (Test-Path "bin/bin/pdfium.dll") {
+            Copy-Item "bin/bin/pdfium.dll" "bin/pdfium.dll" -Force
+          }
+          Remove-Item pdfium.tgz -Force
+
+          # 2. ONNX Runtime (optional local figure/OCR inference DLLs)
+          $ortUrl = "https://github.com/microsoft/onnxruntime/releases/download/v${{ env.ONNXRUNTIME_VERSION }}/onnxruntime-win-x64-${{ env.ONNXRUNTIME_VERSION }}.zip"
+          try {
+            Invoke-WebRequest -Uri $ortUrl -OutFile ort.zip
+            Expand-Archive -Path ort.zip -DestinationPath ort_tmp -Force
+            Get-ChildItem -Path ort_tmp -Recurse -Filter "onnxruntime*.dll" | ForEach-Object {
+              Copy-Item $_.FullName -Destination "bin/$($_.Name)" -Force
+            }
+            Remove-Item ort.zip, ort_tmp -Recurse -Force
+          } catch {
+            Write-Warning "Could not download ONNX Runtime DLLs (optional): $_"
+          }
+
+      - name: Package Windows App, Browser Extensions & Hosted Word Manifest
+        shell: pwsh
+        run: |
+          $pagesUrl = "https://${{ github.repository_owner }}.github.io/${{ github.event.repository.name }}"
+          python scripts/package_release.py --out-dir dist --skip-models --pages-url $pagesUrl
+
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-dist
+          path: dist/*
+
+  publish-release:
+    needs: [build-windows]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download release artifacts
+        uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ inputs.tag || github.ref_name }}
+          name: IterLit ${{ inputs.tag || github.ref_name }}
+          generate_release_notes: true
+          body: |
+            ## Downloads
+            - **Windows Desktop App (Portable):** `IterLit-Windows-x64.zip` — unzip anywhere and run `iterlit.exe` (includes PDFium, Word Add-in, and Browser Extension).
+            - **Chrome / Edge / Brave Web Clipper:** `iterlit-extension-chrome.zip` — unzip and load via `chrome://extensions` (or install from the store once published).
+            - **Firefox Web Clipper:** `iterlit-extension-firefox.zip` — ready for Firefox Add-ons (AMO).
+            - **Microsoft Word Add-in:** Open **IterLit → Settings → Microsoft Word Add-in → Set Up Word Add-in (One-Click)**, or upload `manifest.production.xml` in Word for the Web.
+          files: |
+            dist/IterLit-Windows-x64.zip
+            dist/iterlit-extension-chrome.zip
+            dist/iterlit-extension-firefox.zip
+            dist/manifest.production.xml

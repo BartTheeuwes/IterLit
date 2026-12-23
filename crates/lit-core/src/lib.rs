@@ -1,0 +1,60 @@
+pub mod alerts;
+pub mod backup;
+pub mod citation_styles;
+pub mod db;
+pub mod importers;
+pub mod metadata;
+pub mod models;
+pub mod oa_download;
+pub mod paths;
+pub mod rename;
+pub mod sync;
+pub mod word_docx;
+pub mod word_setup;
+
+#[cfg(test)]
+mod tests;
+
+pub use alerts::{
+    check_library_alerts, is_non_journal_published_candidate, is_preprint_doi_or_journal,
+};
+pub use backup::{create_rolling_backup, ensure_daily_backup, get_backups_dir, list_backups};
+pub use citation_styles::{
+    ParsedAuthor, format_bibliography_entry, format_document_citations, get_paper_authors,
+    list_styles, match_legacy_csl_items, paper_to_csl_json, parse_author_name,
+    short_authors_display,
+};
+pub use db::{BulkActionResult, Database, SearchHit, compute_paper_id, matches_smart_rules};
+pub use importers::{
+    ImportReferencesOptions, ParsedReference, format_bibtex, format_library_bibtex,
+    format_library_ris, format_ris, import_references_into_db,
+    import_references_into_db_with_options, import_references_with_options, parse_bibtex,
+    parse_references_file, parse_ris,
+};
+pub use metadata::{
+    USER_AGENT, VerifyMetadataResult, clean_doi, extract_arxiv_from_text, extract_doi_from_text,
+    extract_pmcid_from_text, extract_pmid_from_text, fetch_by_doi, format_authors_compact_str,
+    format_authors_display, resolve_citation_online_url, resolve_citation_reference,
+    search_metadata_online, sequence_similarity, title_similarity, verify_paper_metadata,
+};
+pub use models::*;
+pub use oa_download::{download_open_access_paper, validate_pdf_bytes};
+pub use paths::RuntimePaths;
+pub use rename::{
+    RenamePdfResult, build_clean_pdf_filename, rename_paper_pdf_clean, rename_paper_pdf_detailed,
+};
+pub use sync::{
+    WatchedFolderFile, list_watched_folder_latest, scan_watched_folder_new_pdfs,
+    sync_library_with_folder,
+};
+pub use word_docx::{
+    MANIFEST_ID, MANIFEST_VERSION, NormalTemplateStatus, create_litreader_starter_docx,
+    enable_litreader_in_docx, find_normal_template_path, get_normal_template_status,
+    install_litreader_in_normal_template, is_litreader_installed_in_ooxml, is_word_running,
+    remove_litreader_from_normal_template, remove_litreader_from_ooxml,
+};
+pub use word_setup::{
+    WordOneClickResult, WordSetupStatus, generate_localhost_tls_cert, get_word_setup_status,
+    is_localhost_cert_trusted, is_word_manifest_registered, register_word_manifest,
+    run_one_click_word_setup, trust_localhost_cert,
+};

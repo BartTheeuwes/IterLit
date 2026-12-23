@@ -1,0 +1,90 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/lit-core",
+    "crates/lit-pdf",
+    "crates/lit-analyze",
+    "crates/lit-bridge",
+    "crates/lit-app",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+authors = ["IterLit Contributors"]
+
+[workspace.dependencies]
+# Internal workspace crates
+lit-core = { path = "crates/lit-core" }
+lit-pdf = { path = "crates/lit-pdf" }
+lit-analyze = { path = "crates/lit-analyze" }
+lit-bridge = { path = "crates/lit-bridge" }
+
+# Core / serialization / concurrency
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+anyhow = "1"
+thiserror = "2"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+chrono = { version = "0.4", features = ["serde"] }
+uuid = { version = "1", features = ["v4", "serde"] }
+sha2 = "0.10"
+hex = "0.4"
+regex = "1"
+once_cell = "1"
+unicode-normalization = "0.1"
+base64 = "0.22"
+urlencoding = "2"
+parking_lot = "0.12"
+crossbeam-channel = "0.5"
+lru = "0.12"
+rayon = "1.12"
+directories = "5"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tempfile = "3"
+walkdir = "2"
+
+# SQLite + FTS5 + online backup
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+
+# Networking (rustls + ring only — zero OpenSSL or aws-lc/CMake C dependency)
+reqwest = { version = "0.12", default-features = false, features = ["json", "blocking", "rustls-tls-webpki-roots-no-provider", "multipart", "gzip"] }
+
+# PDF rendering & in-memory editing
+pdfium-render = { version = "0.9", features = ["image_025"] }
+lopdf = "0.34"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+imageproc = "0.25"
+
+# Native ONNX ML & OCR (dynamic runtime loading matching bin/onnxruntime.dll)
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic", "api-31"] }
+ndarray = "0.17"
+ocrs = "0.13"
+
+# Embedded HTTP/HTTPS bridge
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "fs"] }
+axum = { version = "0.8", features = ["multipart"] }
+tower-http = { version = "0.6", features = ["cors", "fs"] }
+axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
+tokio-stream = { version = "0.1", features = ["sync"] }
+futures-util = "0.3"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+ring = "0.17"
+
+# Native GPU Desktop GUI & OS integration
+eframe = { version = "0.36", features = ["persistence"] }
+egui = "0.36"
+egui_extras = { version = "0.36", features = ["image"] }
+rfd = "0.17"
+arboard = "3.6"
+open = "5"
+tray-icon = "0.19"
+muda = "0.15"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

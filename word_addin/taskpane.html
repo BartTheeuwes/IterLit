@@ -1,0 +1,225 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>IterLit Cite — Microsoft Word Add-in</title>
+    <link rel="stylesheet" href="taskpane.css?v=4" />
+    <!-- Office.js is loaded automatically when running inside Microsoft Word -->
+    <script src="https://appsforoffice.microsoft.com/lib/1/hosted/office.js" async></script>
+  </head>
+  <body>
+    <div id="app" class="app-shell">
+      <!-- Top Header -->
+      <header class="header">
+        <div class="header-left">
+          <div class="brand-badge" aria-hidden="true">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="28" height="28" role="img" aria-label="IterLit logo">
+              <defs>
+                <linearGradient id="iterlit-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="#4F46E5"/>
+                  <stop offset="50%" stop-color="#2563EB"/>
+                  <stop offset="100%" stop-color="#0D9488"/>
+                </linearGradient>
+              </defs>
+              <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#iterlit-bg)"/>
+              <path d="M 76.2 204.5 A 187.0 187.0 0 0 1 390.5 126.1" fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" opacity="0.96"/>
+              <polygon points="425.5,177.0 412.7,81.9 352.5,148.8" fill="#FFFFFF"/>
+              <path d="M 435.8 307.5 A 187.0 187.0 0 0 1 121.5 385.9" fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" opacity="0.96"/>
+              <polygon points="86.5,335.0 99.3,430.1 159.5,363.2" fill="#FFFFFF"/>
+              <path d="M 193 155 L 288 155 L 337 204 L 337 339 A 18 18 0 0 1 319 357 L 193 357 A 18 18 0 0 1 175 339 L 175 173 A 18 18 0 0 1 193 155 Z" fill="#FFFFFF"/>
+              <polygon points="288,155 288,204 337,204" fill="#2C6CD6" opacity="0.68"/>
+              <rect x="203" y="246" width="106" height="19" rx="9.5" fill="#2C60DA" opacity="0.94"/>
+              <rect x="203" y="285" width="82" height="19" rx="9.5" fill="#108C90" opacity="0.94"/>
+            </svg>
+          </div>
+          <div>
+            <div class="brand-title">IterLit Cite</div>
+            <div id="connection-status" class="brand-sub">Connecting…</div>
+          </div>
+        </div>
+        <div class="header-actions">
+          <button
+            id="btn-refresh-doc"
+            class="icon-btn"
+            title="Refresh all citations &amp; bibliography in document"
+          >
+            ↻
+          </button>
+        </div>
+      </header>
+
+      <!-- Preview Mode Banner (only shown when opened in a regular browser outside Word) -->
+      <div id="preview-banner" class="preview-banner hidden">
+        <span>Browser Preview Mode</span>
+        <span class="preview-hint">Simulating a live Word document</span>
+      </div>
+
+      <!-- Demo Mode Banner (shown when using Built-in Sample Library without local IterLit Desktop) -->
+      <div id="demo-banner" class="demo-banner hidden">
+        <span>Demo Library (Sample Papers)</span>
+        <button id="btn-reconnect-desktop" class="demo-connect-btn" title="Try connecting to your local IterLit Desktop app">
+          Connect Desktop
+        </button>
+      </div>
+
+      <!-- Navigation Tabs -->
+      <nav class="tabs" role="tablist">
+        <button class="tab active" data-tab="references" role="tab">
+          References
+        </button>
+        <button class="tab" data-tab="style" role="tab">
+          Style &amp; Bib
+        </button>
+        <button class="tab" data-tab="document" role="tab">
+          Document <span id="doc-count-pill" class="count-pill">0</span>
+        </button>
+      </nav>
+
+      <!-- Toast / Status Feedback -->
+      <div id="toast" class="toast hidden" role="status"></div>
+
+      <!-- TAB 1: REFERENCES -->
+      <section id="tab-references" class="tab-panel active">
+        <!-- Edit-at-Cursor Bar (appears when cursor is inside an existing IterLit citation in Word) -->
+        <div id="edit-cluster-bar" class="edit-bar hidden">
+          <div class="edit-bar-head">
+            <span class="edit-bar-title">Editing Citation at Cursor</span>
+            <div class="draft-head-actions">
+              <button id="btn-toggle-edit-opts" class="link-btn">Options</button>
+              <button id="btn-cancel-edit" class="link-btn">Cancel</button>
+            </div>
+          </div>
+          <div id="edit-cluster-items" class="selected-chips"></div>
+          <div id="edit-cluster-options" class="draft-options hidden"></div>
+          <div class="edit-bar-actions">
+            <button id="btn-save-edit" class="btn-primary btn-sm">Update Citation</button>
+            <button id="btn-delete-cluster" class="btn-danger btn-sm">Remove Citation</button>
+          </div>
+        </div>
+
+        <!-- Search + Collection Filter -->
+        <div class="search-controls">
+          <div class="search-box">
+            <span class="search-icon">⌕</span>
+            <input
+              id="search-input"
+              type="text"
+              placeholder="Search title, author, year, DOI, or PDF text…"
+              autocomplete="off"
+            />
+            <button id="btn-clear-search" class="clear-x hidden" title="Clear search">×</button>
+          </div>
+          <div class="filter-row">
+            <select id="collection-select" class="select-input">
+              <option value="">All References</option>
+            </select>
+            <span id="library-count" class="muted-count">0 papers</span>
+          </div>
+        </div>
+
+        <!-- Selected Draft Queue (when 1+ papers are checked) -->
+        <div id="draft-tray" class="draft-tray hidden">
+          <div class="draft-head">
+            <span id="draft-label" class="draft-title">Selected (0)</span>
+            <div class="draft-head-actions">
+              <button id="btn-toggle-opts" class="link-btn">Options</button>
+              <button id="btn-clear-selection" class="link-btn">Clear</button>
+            </div>
+          </div>
+          <div id="draft-chips" class="selected-chips"></div>
+          <!-- Optional per-citation prefix / locator / suppress-author panel -->
+          <div id="draft-options" class="draft-options hidden"></div>
+        </div>
+
+        <!-- Paper List -->
+        <div id="papers-list" class="papers-list">
+          <div class="empty-state">Loading your IterLit library…</div>
+        </div>
+
+        <!-- Sticky Bottom Insert Bar -->
+        <div class="sticky-footer">
+          <div class="footer-style-pill">
+            Style: <strong id="footer-style-name">Nature</strong>
+          </div>
+          <button id="btn-insert-citation" class="btn-primary" disabled>
+            Insert Citation
+          </button>
+        </div>
+      </section>
+
+      <!-- TAB 2: STYLE & BIBLIOGRAPHY -->
+      <section id="tab-style" class="tab-panel">
+        <div class="panel-scroll">
+          <div class="card">
+            <div class="card-title">Bibliography Actions</div>
+            <p class="card-desc">
+              Insert a dynamically updated bibliography at your cursor, or refresh numbering and formatting across the entire manuscript.
+            </p>
+            <div class="btn-stack">
+              <button id="btn-insert-bib" class="btn-primary">
+                Insert / Update Bibliography at Cursor
+              </button>
+              <button id="btn-reformat-all" class="btn-secondary">
+                Refresh All Citations &amp; Bibliography
+              </button>
+            </div>
+          </div>
+
+          <div class="section-heading">Citation Style (11 Journal Presets)</div>
+          <p class="section-sub">
+            Switching styles instantly reformats every in-text citation and the bibliography in your document.
+          </p>
+          <div id="styles-list" class="styles-list"></div>
+        </div>
+      </section>
+
+      <!-- TAB 3: DOCUMENT & MENDELEY COMPATIBILITY -->
+      <section id="tab-document" class="tab-panel">
+        <div class="panel-scroll">
+          <div class="card">
+            <div class="card-head-row">
+              <div class="card-title">Cited in This Document</div>
+              <button id="btn-copy-bib" class="link-btn">Copy Plain Bib</button>
+            </div>
+            <div id="doc-cited-list" class="doc-cited-list">
+              <div class="empty-state compact">No IterLit citations inserted yet.</div>
+            </div>
+          </div>
+
+          <!-- Mendeley / Zotero Legacy Citation Detector -->
+          <div class="card">
+            <div class="card-title">Mendeley &amp; Zotero Migration</div>
+            <p class="card-desc">
+              Scan this Word document for legacy Mendeley Desktop, Mendeley Cite, or Zotero citation fields (<code>CSL_CITATION</code>) to match or import them into your IterLit library.
+            </p>
+            <div class="btn-stack">
+              <button id="btn-scan-legacy" class="btn-secondary">
+                Scan Document for Mendeley / Zotero Citations
+              </button>
+            </div>
+            <div id="legacy-results" class="legacy-results hidden"></div>
+          </div>
+
+          <!-- Browser Preview Sandbox (hidden inside real Microsoft Word) -->
+          <div id="sandbox-preview-card" class="card hidden">
+            <div class="card-head-row">
+              <div class="card-title">Simulated Word Manuscript</div>
+              <button id="btn-sandbox-reset" class="link-btn">Reset</button>
+            </div>
+            <p class="card-desc">
+              Click any inserted citation pill below to simulate placing your cursor inside it to edit!
+            </p>
+            <div id="sandbox-doc" class="sandbox-doc"></div>
+            <div id="sandbox-bib-wrap" class="sandbox-bib-wrap hidden">
+              <div class="sandbox-bib-heading">References</div>
+              <div id="sandbox-bib" class="sandbox-bib"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <script src="taskpane.js?v=4"></script>
+  </body>
+</html>

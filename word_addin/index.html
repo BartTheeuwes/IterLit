@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>IterLit Cite — Microsoft Word Add-in</title>
+    <link rel="icon" type="image/png" href="assets/icon-32.png" />
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #4f46e5;
+        --accent-hover: #4338ca;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.6;
+      }
+      .wrap {
+        max-width: 760px;
+        margin: 48px auto;
+        padding: 0 20px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 32px;
+        box-shadow: 0 1px 3px rgba(15, 23, 42, 0.05);
+      }
+      .hero {
+        display: flex;
+        align-items: center;
+        gap: 16px;
+        margin-bottom: 18px;
+      }
+      .hero svg {
+        width: 56px;
+        height: 56px;
+        flex-shrink: 0;
+        display: block;
+      }
+      h1 {
+        margin: 0;
+        font-size: 24px;
+        letter-spacing: -0.02em;
+      }
+      .sub {
+        margin: 2px 0 0;
+        color: var(--muted);
+        font-size: 14px;
+      }
+      .actions {
+        display: flex;
+        flex-wrap: wrap;
+        gap: 10px;
+        margin: 22px 0;
+      }
+      .btn {
+        display: inline-flex;
+        align-items: center;
+        gap: 6px;
+        padding: 9px 16px;
+        border-radius: 8px;
+        font-size: 14px;
+        font-weight: 600;
+        text-decoration: none;
+        border: 1px solid var(--border);
+        color: var(--text);
+        background: var(--surface);
+      }
+      .btn-primary {
+        background: var(--accent);
+        border-color: var(--accent);
+        color: #fff;
+      }
+      .btn-primary:hover { background: var(--accent-hover); }
+      .btn:hover:not(.btn-primary) { background: #f1f5f9; }
+      ul {
+        padding-left: 20px;
+        color: var(--muted);
+      }
+      li { margin: 6px 0; }
+      footer {
+        margin-top: 24px;
+        font-size: 13px;
+        color: var(--muted);
+        display: flex;
+        gap: 16px;
+      }
+      footer a { color: var(--accent); text-decoration: none; }
+      footer a:hover { text-decoration: underline; }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <section class="card">
+        <div class="hero">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="56" height="56" role="img" aria-label="IterLit Cite logo">
+            <defs>
+              <linearGradient id="iterlit-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#4F46E5"/>
+                <stop offset="50%" stop-color="#2563EB"/>
+                <stop offset="100%" stop-color="#0D9488"/>
+              </linearGradient>
+            </defs>
+            <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#iterlit-bg)"/>
+            <path d="M 76.2 204.5 A 187.0 187.0 0 0 1 390.5 126.1" fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" opacity="0.96"/>
+            <polygon points="425.5,177.0 412.7,81.9 352.5,148.8" fill="#FFFFFF"/>
+            <path d="M 435.8 307.5 A 187.0 187.0 0 0 1 121.5 385.9" fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" opacity="0.96"/>
+            <polygon points="86.5,335.0 99.3,430.1 159.5,363.2" fill="#FFFFFF"/>
+            <path d="M 193 155 L 288 155 L 337 204 L 337 339 A 18 18 0 0 1 319 357 L 193 357 A 18 18 0 0 1 175 339 L 175 173 A 18 18 0 0 1 193 155 Z" fill="#FFFFFF"/>
+            <polygon points="288,155 288,204 337,204" fill="#2C6CD6" opacity="0.68"/>
+            <rect x="203" y="246" width="106" height="19" rx="9.5" fill="#2C60DA" opacity="0.94"/>
+            <rect x="203" y="285" width="82" height="19" rx="9.5" fill="#108C90" opacity="0.94"/>
+          </svg>
+          <div>
+            <h1>IterLit Cite</h1>
+            <p class="sub">Interactive citation &amp; bibliography add-in for Microsoft Word</p>
+          </div>
+        </div>
+        <p>
+          IterLit Cite connects Microsoft Word (Windows, macOS, and Word on the Web) directly to
+          your local <strong>IterLit</strong> desktop library—with a built-in interactive Demo
+          Library so you can explore citation formatting right away.
+        </p>
+        <ul>
+          <li>Insert single or multi-paper citations with prefixes, suffixes, locators, and suppress-author options.</li>
+          <li>Switch between <strong>11 journal styles</strong> (Nature, Cell, Science, PNAS, Development, eLife, PLOS, APA 7, Vancouver, Harvard, IEEE) in one click.</li>
+          <li>Store citation metadata cleanly inside your <code>.docx</code> file (Custom XML Parts) so documents stay portable.</li>
+          <li>Scan and migrate legacy Mendeley and Zotero citations inside existing manuscripts.</li>
+        </ul>
+        <div class="actions">
+          <a class="btn btn-primary" href="taskpane.html">Open Add-in Taskpane</a>
+          <a class="btn" href="taskpane.html?demo=1">Try Interactive Demo</a>
+          <a class="btn" href="support.html">Setup &amp; Support</a>
+          <a class="btn" href="privacy.html">Privacy Policy</a>
+        </div>
+        <footer>
+          <a href="support.html">Support</a>
+          <a href="privacy.html">Privacy Policy</a>
+        </footer>
+      </section>
+    </main>
+  </body>
+</html>

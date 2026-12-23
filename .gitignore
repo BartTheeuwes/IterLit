@@ -1,0 +1,23 @@
+# Rust build outputs
+/target
+**/*.rs.bk
+*.pdb
+
+# Personal library database, backups, local TLS keys, ONNX models, PDFs & runtime state
+/data/
+/pdfs/
+/bin/
+/.cargo/config.toml
+
+# Distribution / packaging outputs
+/dist/
+/word_addin/dist/
+*.zip
+
+# Python, environment & OS clutter
+**/__pycache__/
+*.py[cod]
+.env
+.env.*
+.DS_Store
+Thumbs.db

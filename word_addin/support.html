@@ -1,0 +1,152 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Support — IterLit Cite for Microsoft Word</title>
+    <link rel="icon" type="image/png" href="assets/icon-32.png" />
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #4f46e5;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+      }
+      .wrap {
+        max-width: 780px;
+        margin: 40px auto;
+        padding: 0 20px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 32px;
+      }
+      .top {
+        display: flex;
+        align-items: center;
+        gap: 12px;
+        margin-bottom: 18px;
+      }
+      .top svg { width: 40px; height: 40px; flex-shrink: 0; display: block; }
+      h1 { margin: 0; font-size: 22px; }
+      h2 { margin: 26px 0 8px; font-size: 16px; color: var(--text); }
+      p, li { color: var(--muted); font-size: 14px; }
+      code {
+        background: #f1f5f9;
+        padding: 2px 6px;
+        border-radius: 5px;
+        font-size: 12.5px;
+        color: #1e293b;
+      }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      .callout {
+        background: #eef2ff;
+        border: 1px solid #c7d2fe;
+        border-radius: 10px;
+        padding: 14px 16px;
+        margin: 16px 0;
+        color: #312e81;
+        font-size: 13.5px;
+      }
+      .nav {
+        margin-top: 28px;
+        padding-top: 16px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        gap: 16px;
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <article class="card">
+        <div class="top">
+          <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="40" height="40" role="img" aria-label="IterLit Cite logo">
+            <defs>
+              <linearGradient id="iterlit-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+                <stop offset="0%" stop-color="#4F46E5"/>
+                <stop offset="50%" stop-color="#2563EB"/>
+                <stop offset="100%" stop-color="#0D9488"/>
+              </linearGradient>
+            </defs>
+            <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#iterlit-bg)"/>
+            <path d="M 76.2 204.5 A 187.0 187.0 0 0 1 390.5 126.1" fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" opacity="0.96"/>
+            <polygon points="425.5,177.0 412.7,81.9 352.5,148.8" fill="#FFFFFF"/>
+            <path d="M 435.8 307.5 A 187.0 187.0 0 0 1 121.5 385.9" fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" opacity="0.96"/>
+            <polygon points="86.5,335.0 99.3,430.1 159.5,363.2" fill="#FFFFFF"/>
+            <path d="M 193 155 L 288 155 L 337 204 L 337 339 A 18 18 0 0 1 319 357 L 193 357 A 18 18 0 0 1 175 339 L 175 173 A 18 18 0 0 1 193 155 Z" fill="#FFFFFF"/>
+            <polygon points="288,155 288,204 337,204" fill="#2C6CD6" opacity="0.68"/>
+            <rect x="203" y="246" width="106" height="19" rx="9.5" fill="#2C60DA" opacity="0.94"/>
+            <rect x="203" y="285" width="82" height="19" rx="9.5" fill="#108C90" opacity="0.94"/>
+          </svg>
+          <div>
+            <h1>IterLit Cite — Setup &amp; Support</h1>
+          </div>
+        </div>
+
+        <p>
+          <strong>IterLit Cite</strong> lets you search your reference library, insert formatted
+          in-text citations, switch between 11 journal citation styles, and maintain an
+          automatically updated bibliography inside Microsoft Word.
+        </p>
+
+        <div class="callout">
+          <strong>Want to try IterLit Cite without installing the desktop app first?</strong><br />
+          Open IterLit Cite in Microsoft Word and click <strong>Try Built-in Demo Library</strong>.
+          You can insert citations, edit citations at your cursor, switch across all 11 journal
+          styles, and generate a formatted bibliography immediately.
+        </div>
+
+        <h2>1. Connecting to Your Local IterLit Desktop Library</h2>
+        <ol>
+          <li>Launch the <strong>IterLit</strong> desktop application on your Windows or macOS computer.</li>
+          <li>In IterLit, open <strong>Settings → Microsoft Word Add-in</strong> to run the One-Click Setup and verify the local HTTPS listener (<code>https://localhost:8443</code>) is active.</li>
+          <li>In Microsoft Word, click <strong>IterLit Cite</strong> on the <strong>References</strong> or <strong>Home</strong> tab.</li>
+          <li>IterLit Cite connects automatically to your local library. Click the refresh icon (<code>↻</code>) if you launched IterLit after opening Word.</li>
+        </ol>
+
+        <h2>2. Inserting &amp; Editing Citations</h2>
+        <ul>
+          <li>Check one or more papers in the <strong>References</strong> tab and click <strong>Insert Citation</strong> (or press <code>Ctrl+Enter</code>).</li>
+          <li>Click <strong>Options</strong> in the selection bar to add prefixes (e.g. <em>see also</em>), page locators, suffixes, or suppress the author name.</li>
+          <li>Place your cursor inside any existing IterLit citation in Word to add/remove papers or update its options in place.</li>
+          <li>Open the <strong>Style &amp; Bib</strong> tab to insert a live bibliography or switch instantly between Nature, Cell, Science, PNAS, Development, eLife, PLOS, APA 7, Vancouver, Harvard, and IEEE.</li>
+        </ul>
+
+        <h2>3. Troubleshooting</h2>
+        <ul>
+          <li><strong>"Could not reach local IterLit server":</strong> Ensure IterLit Desktop is open, then click <strong>Retry Local Connection</strong> or <code>↻</code>. On Windows/macOS, confirm the local certificate is trusted in IterLit <strong>Settings → Microsoft Word Add-in</strong>.</li>
+          <li><strong>Word on the Web:</strong> Most modern Chromium browsers (Edge, Chrome) allow Word on the Web to connect to local IterLit when IterLit is running on the same computer. If your browser or network policy blocks localhost requests, you can still explore the add-in using <strong>Demo Mode</strong>.</li>
+          <li><strong>Institutional Microsoft 365 accounts:</strong> If add-in installation is restricted by your university or organization, ask your Microsoft 365 administrator to approve IterLit Cite in the Microsoft 365 Admin Center under <em>Integrated apps</em>.</li>
+        </ul>
+
+        <h2>4. Contact &amp; Feedback</h2>
+        <p>
+          For bug reports, citation style requests, or deployment questions, please contact the
+          IterLit maintainer through the IterLit project repository or support channel listed on
+          the Microsoft AppSource store page.
+        </p>
+
+        <nav class="nav">
+          <a href="index.html">Home</a>
+          <a href="taskpane.html?demo=1">Interactive Demo</a>
+          <a href="privacy.html">Privacy Policy</a>
+        </nav>
+      </article>
+    </main>
+  </body>
+</html>

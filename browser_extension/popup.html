@@ -1,0 +1,170 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>IterLit Web Clipper</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <div class="clip-root">
+      <header class="clip-header">
+        <div class="clip-brand">
+          <span class="clip-logo" aria-hidden="true">
+            <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="24" height="24" role="img" aria-label="IterLit logo">
+              <defs>
+                <linearGradient id="iterlit-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+                  <stop offset="0%" stop-color="#4F46E5"/>
+                  <stop offset="50%" stop-color="#2563EB"/>
+                  <stop offset="100%" stop-color="#0D9488"/>
+                </linearGradient>
+              </defs>
+              <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#iterlit-bg)"/>
+              <path d="M 76.2 204.5 A 187.0 187.0 0 0 1 390.5 126.1" fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" opacity="0.96"/>
+              <polygon points="425.5,177.0 412.7,81.9 352.5,148.8" fill="#FFFFFF"/>
+              <path d="M 435.8 307.5 A 187.0 187.0 0 0 1 121.5 385.9" fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" opacity="0.96"/>
+              <polygon points="86.5,335.0 99.3,430.1 159.5,363.2" fill="#FFFFFF"/>
+              <path d="M 193 155 L 288 155 L 337 204 L 337 339 A 18 18 0 0 1 319 357 L 193 357 A 18 18 0 0 1 175 339 L 175 173 A 18 18 0 0 1 193 155 Z" fill="#FFFFFF"/>
+              <polygon points="288,155 288,204 337,204" fill="#2C6CD6" opacity="0.68"/>
+              <rect x="203" y="246" width="106" height="19" rx="9.5" fill="#2C60DA" opacity="0.94"/>
+              <rect x="203" y="285" width="82" height="19" rx="9.5" fill="#108C90" opacity="0.94"/>
+            </svg>
+          </span>
+          <div>
+            <div class="clip-brand-title">IterLit Web Clipper</div>
+            <div id="connStatus" class="clip-conn checking">Connecting to IterLit…</div>
+          </div>
+        </div>
+        <button id="toggleSettingsBtn" class="icon-btn" title="Server URL settings" aria-label="Settings">
+          ⚙
+        </button>
+      </header>
+
+      <div id="serverSettingsBox" class="settings-box hidden">
+        <label class="field">
+          <span>Local IterLit URL</span>
+          <div class="row">
+            <input id="serverUrlInput" type="text" placeholder="http://127.0.0.1:8000" />
+            <button id="saveServerUrlBtn" class="btn-secondary" type="button">Save</button>
+          </div>
+        </label>
+      </div>
+
+      <div id="blockedBanner" class="banner error hidden"></div>
+      <div id="queueBanner" class="banner info hidden"></div>
+
+      <nav class="mode-tabs" role="tablist" aria-label="Clipper mode">
+        <button id="modeTabSingle" class="mode-tab active" type="button" role="tab" aria-selected="true">
+          This Tab
+        </button>
+        <button id="modeTabBatch" class="mode-tab" type="button" role="tab" aria-selected="false">
+          <span>All Open Tabs</span>
+          <span id="batchCountBadge" class="mode-badge hidden">0</span>
+        </button>
+      </nav>
+
+      <div id="existingBanner" class="banner info hidden"></div>
+
+      <main id="clipForm" class="clip-body">
+        <label class="field">
+          <span>Title</span>
+          <input id="titleInput" type="text" placeholder="Article title…" />
+        </label>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>DOI</span>
+            <input id="doiInput" type="text" placeholder="10.xxxx/..." />
+          </label>
+          <label class="field">
+            <span>Year</span>
+            <input id="yearInput" type="text" placeholder="2025" />
+          </label>
+        </div>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Authors</span>
+            <input id="authorsInput" type="text" placeholder="Detected authors…" />
+          </label>
+          <label class="field">
+            <span>Journal</span>
+            <input id="journalInput" type="text" placeholder="Journal…" />
+          </label>
+        </div>
+
+        <section class="files-box">
+          <div class="section-label">PDFs Detected on This Page</div>
+          <div id="companionNote" class="companion-note hidden"></div>
+          <div id="mainPdfRow" class="file-row"></div>
+          <div id="suppList" class="supp-list"></div>
+          <div id="noPdfHint" class="hint hidden">
+            No direct PDF link detected on this page. Tip: open the article's PDF view in Chrome/Edge and click Clipper again, or save metadata only now.
+          </div>
+        </section>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Collection</span>
+            <select id="collectionSelect">
+              <option value="">None (All Papers)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Tags (comma-separated)</span>
+            <input id="tagsInput" type="text" placeholder="lineage, review…" />
+          </label>
+        </div>
+
+        <div id="resultBanner" class="banner hidden"></div>
+      </main>
+
+      <main id="batchForm" class="clip-body hidden">
+        <div class="batch-toolbar">
+          <div class="batch-sel-btns">
+            <button id="batchSelectAllBtn" class="mini-pill-btn" type="button">All</button>
+            <button id="batchSelectMissingBtn" class="mini-pill-btn hidden" type="button">Needs PDF</button>
+            <button id="batchSelectNoneBtn" class="mini-pill-btn" type="button">None</button>
+          </div>
+          <button id="batchRescanBtn" class="mini-pill-btn" type="button" title="Rescan all open browser tabs">
+            ↻ Rescan
+          </button>
+        </div>
+
+        <div id="batchSummaryStrip" class="batch-summary-strip hidden"></div>
+        <div id="batchScanStatus" class="companion-note loading hidden">Scanning open browser tabs…</div>
+        <div id="batchList" class="batch-list"></div>
+        <div id="batchEmptyHint" class="hint hidden">
+          No open academic paper or PDF tabs detected in this browser window. Open paper webpages from your IterLit Library and click Rescan.
+        </div>
+
+        <label class="file-item batch-supp-opt">
+          <input id="batchIncludeSupps" type="checkbox" checked />
+          <span>Also download detected supplementary PDFs</span>
+        </label>
+
+        <div class="grid-2">
+          <label class="field">
+            <span>Collection</span>
+            <select id="batchCollectionSelect">
+              <option value="">None (All Papers)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Tags (comma-separated)</span>
+            <input id="batchTagsInput" type="text" placeholder="lineage, review…" />
+          </label>
+        </div>
+
+        <div id="batchResultBanner" class="banner hidden"></div>
+      </main>
+
+      <footer class="clip-footer">
+        <button id="openAppBtn" class="btn-secondary" type="button">Open IterLit</button>
+        <button id="saveBtn" class="btn-primary" type="button" disabled>Save to IterLit</button>
+      </footer>
+    </div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

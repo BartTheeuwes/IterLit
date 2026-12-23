@@ -1,0 +1,20 @@
+[package]
+name = "lit-pdf"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lit-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+lru.workspace = true
+pdfium-render.workspace = true
+lopdf.workspace = true
+image.workspace = true

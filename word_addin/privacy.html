@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Privacy Policy — IterLit Cite</title>
+    <link rel="icon" type="image/png" href="assets/icon-32.png" />
+    <style>
+      :root {
+        --bg: #f8fafc;
+        --surface: #ffffff;
+        --border: #e2e8f0;
+        --text: #0f172a;
+        --muted: #475569;
+        --accent: #4f46e5;
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: "Segoe UI", -apple-system, BlinkMacSystemFont, Roboto, Helvetica, Arial, sans-serif;
+        background: var(--bg);
+        color: var(--text);
+        line-height: 1.65;
+      }
+      .wrap {
+        max-width: 780px;
+        margin: 40px auto;
+        padding: 0 20px;
+      }
+      .card {
+        background: var(--surface);
+        border: 1px solid var(--border);
+        border-radius: 14px;
+        padding: 32px;
+      }
+      h1 { margin: 0 0 4px; font-size: 22px; }
+      .updated { margin: 0 0 20px; font-size: 12.5px; color: var(--muted); }
+      h2 { margin: 24px 0 8px; font-size: 16px; }
+      p, li { color: var(--muted); font-size: 14px; }
+      a { color: var(--accent); text-decoration: none; }
+      a:hover { text-decoration: underline; }
+      .nav {
+        margin-top: 28px;
+        padding-top: 16px;
+        border-top: 1px solid var(--border);
+        display: flex;
+        gap: 16px;
+        font-size: 13px;
+      }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <article class="card">
+        <h1>Privacy Policy — IterLit Cite</h1>
+        <p class="updated">Last updated: December 2026</p>
+
+        <p>
+          IterLit Cite is designed with a <strong>local-first, privacy-preserving</strong>
+          architecture. We do not collect, sell, or store your manuscripts, citations, or personal
+          information on external servers.
+        </p>
+
+        <h2>1. Data Accessed in Microsoft Word</h2>
+        <p>
+          IterLit Cite requests <code>ReadWriteDocument</code> permission solely to perform
+          user-initiated citation tasks in the active Word document:
+        </p>
+        <ul>
+          <li>Inserting and updating citation Content Controls at your cursor position.</li>
+          <li>Inserting and refreshing the formatted bibliography block.</li>
+          <li>Reading and writing IterLit citation metadata inside the document's Custom XML Parts (or custom document properties) so your citations remain editable when reopened.</li>
+          <li>Scanning legacy Mendeley/Zotero citation fields only when you explicitly click <em>Scan Document</em>.</li>
+        </ul>
+
+        <h2>2. Where Your Data Goes</h2>
+        <ul>
+          <li><strong>Local Desktop Mode:</strong> When connected to your local IterLit desktop application, all communication occurs exclusively over your machine's loopback interface (<code>localhost</code> / <code>127.0.0.1</code>). Neither your manuscript text nor your reference library is transmitted to any remote server.</li>
+          <li><strong>Demo Mode:</strong> When using the built-in sample library without IterLit Desktop, all citation formatting runs entirely inside your browser/Word taskpane with zero network requests.</li>
+          <li><strong>Static Hosting:</strong> The add-in's static HTML, CSS, JavaScript, and icon files are delivered over HTTPS. Standard web server access logs may record routine HTTP asset requests, without any document content or personal library data.</li>
+        </ul>
+
+        <h2>3. Cookies, Tracking &amp; Third-Party Sharing</h2>
+        <p>
+          IterLit Cite does not use advertising cookies, behavioral analytics, third-party
+          trackers, or external telemetry SDKs. We do not share any user data with third parties.
+        </p>
+
+        <h2>4. Data Retention &amp; Removal</h2>
+        <p>
+          Because IterLit Cite stores no user data on our servers, uninstalling the add-in from
+          Microsoft Word immediately stops all add-in access. Existing citations remain as standard
+          text and Content Controls inside your local Word documents.
+        </p>
+
+        <h2>5. Contact</h2>
+        <p>
+          Questions about this Privacy Policy can be directed to the IterLit maintainer via the
+          support contact published on our Microsoft AppSource listing or <a href="support.html">Support page</a>.
+        </p>
+
+        <nav class="nav">
+          <a href="index.html">Home</a>
+          <a href="support.html">Support</a>
+        </nav>
+      </article>
+    </main>
+  </body>
+</html>

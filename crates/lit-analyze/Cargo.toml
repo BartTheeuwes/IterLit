@@ -1,0 +1,28 @@
+[package]
+name = "lit-analyze"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lit-core.workspace = true
+lit-pdf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+unicode-normalization.workspace = true
+base64.workspace = true
+urlencoding.workspace = true
+parking_lot.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+reqwest.workspace = true
+image.workspace = true
+imageproc.workspace = true
+ort.workspace = true
+ndarray.workspace = true
+ocrs.workspace = true

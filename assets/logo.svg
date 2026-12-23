@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="IterLit logo">
+  <defs>
+    <linearGradient id="iterlit-bg" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4F46E5"/>
+      <stop offset="50%" stop-color="#2563EB"/>
+      <stop offset="100%" stop-color="#0D9488"/>
+    </linearGradient>
+  </defs>
+  <rect x="0" y="0" width="512" height="512" rx="112" fill="url(#iterlit-bg)"/>
+  <!-- Twin orbiting iteration arrows -->
+  <path d="M 76.2 204.5 A 187.0 187.0 0 0 1 390.5 126.1"
+        fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" opacity="0.96"/>
+  <polygon points="425.5,177.0 412.7,81.9 352.5,148.8" fill="#FFFFFF"/>
+  <path d="M 435.8 307.5 A 187.0 187.0 0 0 1 121.5 385.9"
+        fill="none" stroke="#FFFFFF" stroke-width="35" stroke-linecap="round" opacity="0.96"/>
+  <polygon points="86.5,335.0 99.3,430.1 159.5,363.2" fill="#FFFFFF"/>
+  <!-- Folded-corner paper page -->
+  <path d="M 193 155 L 288 155 L 337 204 L 337 339 A 18 18 0 0 1 319 357 L 193 357 A 18 18 0 0 1 175 339 L 175 173 A 18 18 0 0 1 193 155 Z"
+        fill="#FFFFFF"/>
+  <polygon points="288,155 288,204 337,204" fill="#2C6CD6" opacity="0.68"/>
+  <!-- Document lines -->
+  <rect x="203" y="246" width="106" height="19" rx="9.5" fill="#2C60DA" opacity="0.94"/>
+  <rect x="203" y="285" width="82" height="19" rx="9.5" fill="#108C90" opacity="0.94"/>
+</svg>

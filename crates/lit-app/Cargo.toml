@@ -1,0 +1,42 @@
+[package]
+name = "lit-app"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "iterlit"
+path = "src/main.rs"
+
+[[bin]]
+name = "iterlit-bench"
+path = "src/bin/bench_suite.rs"
+
+[dependencies]
+lit-core.workspace = true
+lit-pdf.workspace = true
+lit-analyze.workspace = true
+lit-bridge.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+chrono.workspace = true
+regex.workspace = true
+once_cell.workspace = true
+parking_lot.workspace = true
+crossbeam-channel.workspace = true
+lru.workspace = true
+rayon.workspace = true
+directories.workspace = true
+walkdir.workspace = true
+image.workspace = true
+tokio.workspace = true
+eframe.workspace = true
+egui.workspace = true
+egui_extras.workspace = true
+rfd.workspace = true
+arboard.workspace = true
+open.workspace = true
+tray-icon.workspace = true
+muda.workspace = true

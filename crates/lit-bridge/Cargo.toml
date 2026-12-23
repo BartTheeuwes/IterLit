@@ -1,0 +1,23 @@
+[package]
+name = "lit-bridge"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+lit-core.workspace = true
+lit-pdf.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+parking_lot.workspace = true
+tokio.workspace = true
+axum.workspace = true
+tower-http.workspace = true
+axum-server.workspace = true
+tokio-stream.workspace = true
+futures-util.workspace = true
+rustls.workspace = true
+open.workspace = true
+tempfile.workspace = true
